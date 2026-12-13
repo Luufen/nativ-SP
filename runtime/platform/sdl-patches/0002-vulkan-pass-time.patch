@@ -1,0 +1,202 @@
+--- a/src/gpu/vulkan/SDL_gpu_vulkan.c	2026-08-22 17:43:35.000000000 +0200
++++ b/src/gpu/vulkan/SDL_gpu_vulkan.c	2026-11-27 19:48:00.556690039 +0100
+@@ -32,6 +32,7 @@
+ #include <SDL3/SDL_vulkan.h>
+ 
+ #include "../SDL_sysgpu.h"
++#include "nativ_vk_pass_time.h"
+ #include "../../events/SDL_windowevents_c.h"
+ 
+ // Global Vulkan Loader Entry Points
+@@ -1082,6 +1083,12 @@
+ 
+     bool swapchainRequested;
+     bool isDefrag; // Whether this CB was created for defragging
++    VkQueryPool passTimePool;
++    Uint32 passTimeCapacity, passTimeLimit, passTimeCount;
++    Uint64 *passTimeTicks;
++    Uint32 *passTimeTags;
++    NativVkPassTimeDone passTimeDone;
++    void *passTimeData;
+ } VulkanCommandBuffer;
+ 
+ struct VulkanCommandPool
+@@ -1149,6 +1156,7 @@
+     Uint32 claimedWindowCapacity;
+ 
+     Uint32 queueFamilyIndex;
++    Uint32 passTimeBits;
+     VkQueue unifiedQueue;
+ 
+     VulkanCommandBuffer **submittedCommandBuffers;
+@@ -3201,6 +3209,11 @@
+     for (i = 0; i < commandPool->inactiveCommandBufferCount; i += 1) {
+         commandBuffer = commandPool->inactiveCommandBuffers[i];
+ 
++        if (commandBuffer->passTimePool) {
++            renderer->vkDestroyQueryPool(renderer->logicalDevice, commandBuffer->passTimePool, NULL);
++        }
++        SDL_free(commandBuffer->passTimeTicks);
++        SDL_free(commandBuffer->passTimeTags);
+         SDL_free(commandBuffer->presentDatas);
+         SDL_free(commandBuffer->waitSemaphores);
+         SDL_free(commandBuffer->signalSemaphores);
+@@ -9483,6 +9496,11 @@
+     commandBuffer->commandPool = vulkanCommandPool;
+     commandBuffer->commandBuffer = commandBufferHandle;
+ 
++    commandBuffer->passTimePool = VK_NULL_HANDLE;
++    commandBuffer->passTimeCapacity = 0;
++    commandBuffer->passTimeTicks = NULL;
++    commandBuffer->passTimeTags = NULL;
++    commandBuffer->passTimeDone = NULL;
+     commandBuffer->inFlightFence = VK_NULL_HANDLE;
+ 
+     // Presentation tracking
+@@ -10590,11 +10608,86 @@
+     SDL_UnlockMutex(renderer->disposeLock);
+ }
+ 
++static bool VULKAN_BeginPassTime(SDL_GPUCommandBuffer *cmd, Uint32 capacity,
++                                 NativVkPassTimeDone done, void *userdata)
++{
++    VulkanCommandBuffer *buffer = (VulkanCommandBuffer *)cmd;
++    VulkanRenderer *renderer = buffer->renderer;
++    if (!renderer->passTimeBits || !capacity || capacity > NATIV_VK_PASS_TIME_MAX_MARKS) {
++        return false;
++    }
++    if (capacity > buffer->passTimeCapacity) {
++        Uint32 size = 16;
++        while (size < capacity) {
++            size *= 2;
++        }
++        VkQueryPoolCreateInfo info = { 0 };
++        info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
++        info.queryType = VK_QUERY_TYPE_TIMESTAMP;
++        info.queryCount = size;
++        VkQueryPool pool;
++        Uint64 *ticks = SDL_malloc(size * sizeof(*ticks));
++        Uint32 *tags = SDL_malloc(size * sizeof(*tags));
++        if (!ticks || !tags || renderer->vkCreateQueryPool(renderer->logicalDevice, &info, NULL, &pool) != VK_SUCCESS) {
++            SDL_free(ticks);
++            SDL_free(tags);
++            return false;
++        }
++        if (buffer->passTimePool) {
++            renderer->vkDestroyQueryPool(renderer->logicalDevice, buffer->passTimePool, NULL);
++        }
++        SDL_free(buffer->passTimeTicks);
++        SDL_free(buffer->passTimeTags);
++        buffer->passTimeTicks = ticks;
++        buffer->passTimeTags = tags;
++        buffer->passTimePool = pool;
++        buffer->passTimeCapacity = size;
++    }
++    buffer->passTimeCount = 0;
++    buffer->passTimeLimit = capacity;
++    buffer->passTimeDone = done;
++    buffer->passTimeData = userdata;
++    renderer->vkCmdResetQueryPool(buffer->commandBuffer, buffer->passTimePool, 0, capacity);
++    return true;
++}
++
++static void VULKAN_MarkPassTime(SDL_GPUCommandBuffer *cmd, Uint32 tag)
++{
++    VulkanCommandBuffer *buffer = (VulkanCommandBuffer *)cmd;
++    if (buffer->passTimeDone && buffer->passTimeCount < buffer->passTimeLimit) {
++        Uint32 index = buffer->passTimeCount++;
++        buffer->passTimeTags[index] = tag;
++        buffer->renderer->vkCmdWriteTimestamp(buffer->commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
++                                              buffer->passTimePool, index);
++    }
++}
++
++static void VULKAN_INTERNAL_FinishPassTime(VulkanRenderer *renderer, VulkanCommandBuffer *buffer, bool cancel)
++{
++    if (!buffer->passTimeDone) {
++        return;
++    }
++    const Uint64 *ticks = NULL;
++    Uint32 count = buffer->passTimeCount;
++    if (!cancel && count &&
++        renderer->vkGetQueryPoolResults(renderer->logicalDevice, buffer->passTimePool, 0, count,
++                                        count * sizeof(*ticks), buffer->passTimeTicks,
++                                        sizeof(*ticks), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
++        ticks = buffer->passTimeTicks;
++    }
++    buffer->passTimeDone(buffer->passTimeData, ticks, buffer->passTimeTags, count,
++                         renderer->passTimeBits, renderer->physicalDeviceProperties.properties.limits.timestampPeriod);
++    buffer->passTimeDone = NULL;
++}
++
++static NativVkPassTime vulkanPassTime = { VULKAN_BeginPassTime, VULKAN_MarkPassTime };
++
+ static void VULKAN_INTERNAL_CleanCommandBuffer(
+     VulkanRenderer *renderer,
+     VulkanCommandBuffer *commandBuffer,
+     bool cancel)
+ {
++    VULKAN_INTERNAL_FinishPassTime(renderer, commandBuffer, cancel);
+     if (commandBuffer->autoReleaseFence) {
+         VULKAN_ReleaseFence(
+             (SDL_GPURenderer *)renderer,
+@@ -10861,12 +10954,14 @@
+     }
+ 
+     if (!VULKAN_INTERNAL_EndCommandBuffer(renderer, vulkanCommandBuffer)) {
++        VULKAN_INTERNAL_FinishPassTime(renderer, vulkanCommandBuffer, true);
+         SDL_UnlockMutex(renderer->submitLock);
+         return false;
+     }
+ 
+     vulkanCommandBuffer->inFlightFence = VULKAN_INTERNAL_AcquireFenceFromPool(renderer);
+     if (vulkanCommandBuffer->inFlightFence == NULL) {
++        VULKAN_INTERNAL_FinishPassTime(renderer, vulkanCommandBuffer, true);
+         SDL_UnlockMutex(renderer->submitLock);
+         return false;
+     }
+@@ -10892,6 +10987,7 @@
+         vulkanCommandBuffer->inFlightFence->fence);
+ 
+     if (vulkanResult != VK_SUCCESS) {
++        VULKAN_INTERNAL_FinishPassTime(renderer, vulkanCommandBuffer, true);
+         SDL_UnlockMutex(renderer->submitLock);
+         CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkQueueSubmit, false);
+     }
+@@ -12806,6 +12902,22 @@
+         SDL_LogInfo(SDL_LOG_CATEGORY_GPU, "SDL_GPU Driver: Vulkan");
+     }
+ 
++    if (SDL_GetBooleanProperty(props, NATIV_VK_PASS_TIME_PROPERTY, false)) {
++        Uint32 count = 0;
++        renderer->vkGetPhysicalDeviceQueueFamilyProperties(renderer->physicalDevice, &count, NULL);
++        VkQueueFamilyProperties *queues = SDL_stack_alloc(VkQueueFamilyProperties, count);
++        if (queues) {
++            renderer->vkGetPhysicalDeviceQueueFamilyProperties(renderer->physicalDevice, &count, queues);
++            if (renderer->queueFamilyIndex < count) {
++                renderer->passTimeBits = queues[renderer->queueFamilyIndex].timestampValidBits;
++                if (renderer->passTimeBits) {
++                    SDL_SetPointerProperty(renderer->props, NATIV_VK_PASS_TIME_PROPERTY, &vulkanPassTime);
++                }
++            }
++            SDL_stack_free(queues);
++        }
++    }
++
+     // Record device name
+     const char *deviceName = renderer->physicalDeviceProperties.properties.deviceName;
+     SDL_SetStringProperty(
+--- a/src/gpu/vulkan/SDL_gpu_vulkan_vkfuncs.h	2026-01-01 18:48:19.000000000 +0100
++++ b/src/gpu/vulkan/SDL_gpu_vulkan_vkfuncs.h	2026-11-27 19:48:00.557759713 +0100
+@@ -107,6 +107,11 @@
+ VULKAN_DEVICE_FUNCTION(vkCmdEndRenderPass)
+ VULKAN_DEVICE_FUNCTION(vkCmdPipelineBarrier)
+ VULKAN_DEVICE_FUNCTION(vkCmdResolveImage)
++VULKAN_DEVICE_FUNCTION(vkCmdResetQueryPool)
++VULKAN_DEVICE_FUNCTION(vkCmdWriteTimestamp)
++VULKAN_DEVICE_FUNCTION(vkCreateQueryPool)
++VULKAN_DEVICE_FUNCTION(vkDestroyQueryPool)
++VULKAN_DEVICE_FUNCTION(vkGetQueryPoolResults)
+ VULKAN_DEVICE_FUNCTION(vkCmdSetBlendConstants)
+ VULKAN_DEVICE_FUNCTION(vkCmdSetDepthBias)
+ VULKAN_DEVICE_FUNCTION(vkCmdSetScissor)

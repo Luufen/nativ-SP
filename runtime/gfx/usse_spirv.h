@@ -77,6 +77,15 @@ typedef struct { uint32_t sa[256]; float viewport_z[4]; uint32_t win[8][4]; uint
  * PA-record prologue (vf = null) for it. */
 typedef struct { uint16_t stream, offset, stride, reg; uint8_t fmt, comps, kind, dcomps, rawlen; } UsseVfAttr;
 typedef struct { UsseVfAttr a[32]; int n, npa, index_reg, instance_reg; } UsseVfLayout;
+/* Shader translator diagnostic: the last translation's function-body instructions by source: operation, float-to-half,
+ * half-to-float, other lane conversion, register read, register write, sRGB fix-up, sampling, prologue, epilogue, control flow */
+/* typed F16 register lanes in fragment modules (see usse_spirv.c's typed_mode): 0 off, 1 lanes cut like the
+ * interpreter's halves, 2 the GPU's nearest half, 3 nothing cut; -1 (the default) follows RECOMP_GPU_TYPED. Not bit-exact. */
+void usse_spirv_set_typed(int mode);
+/* Low 16 bits allow dynamic sRGB decode, high 16 allow dynamic encode. UINT32_MAX leaves both branches. */
+void usse_spirv_set_srgb_possible(uint32_t mask);
+#define USSE_SPIRV_NSRC 11
+void usse_spirv_src_counts(unsigned out[USSE_SPIRV_NSRC]);
 SpirvModule usse_spirv_translate(const UsseProgram *prog, const UsseVertexLayout *vl, const UsseFragLayout *fl,
                                   const uint32_t sa_tex_unit[256], int max_smp, int *smp_units, int *nsmp, int color_kind, uint32_t cube_mask, uint32_t snap_mask,
                                   const UsseVfLayout *vf);

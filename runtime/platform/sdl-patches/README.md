@@ -31,3 +31,21 @@ The patch gives the backend one `VkPipelineCache` for all graphics and compute p
 
 Rebuild the patch from a pristine tarball and an edited copy:
 `diff -u a/src/gpu/vulkan/SDL_gpu_vulkan.c b/src/gpu/vulkan/SDL_gpu_vulkan.c` with the file names as `a/src/...` and `b/src/...`.
+
+## 0002-vulkan-pass-time.patch + nativ_vk_pass_time.h
+
+`RECOMP_GPU_PASS_TIME=1` requests the private `nativ.gpu.vulkan.pass_time.v1` device property. The
+Vulkan backend advertises the bridge when the selected graphics queue has nonzero timestamp valid
+bits. It lazily allocates one bounded query pool per profiled command buffer and reads it after
+SDL's normal fence completes. It inserts no wait and uses no pools when profiling is off. A stock
+SDL or unsupported queue reports the counter as unavailable.
+
+Android and Linux pick up the patch in the toolchain scripts above. For a Windows test, build a side
+SDL3.dll from the pinned SDL source with patch 0002 and its header, then put that DLL next to the
+side test binary. No change to the usual Windows SDL dependency is needed.
+
+The GPU log reports elapsed scene, view and motion passes, copies for FRAGCOLOR, ring uploads and
+gaps within each sampled command buffer. The gaps beside FRAGCOLOR are listed separately. Load and
+store operations may already be included in the pass envelope. The CPU flush and recording times
+measure host elapsed time and may overlap GPU execution. Compare with the counter off to check
+profiling overhead on the same workload.

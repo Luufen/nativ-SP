@@ -9,6 +9,7 @@
 package org.projectnativ.app;
 
 import android.content.res.AssetManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.system.Os;
 import android.util.Log;
@@ -107,6 +108,7 @@ public class NativActivity extends SDLActivity {
             if (l.startsWith("arg ")) args.add(v);
             else if (l.startsWith("env ") && v.indexOf('=') > 0) Os.setenv(v.substring(0, v.indexOf('=')), v.substring(v.indexOf('=') + 1), true);
         }
+        Os.setenv("NATIV_ANDROID_MODEL", Build.MODEL, true);
         Log.i(TAG, "data folder " + data + ", " + args.size() + " arguments");
     }
 }

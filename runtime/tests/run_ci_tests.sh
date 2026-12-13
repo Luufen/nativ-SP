@@ -36,6 +36,8 @@ run memblock_budget_test -O1 -g -Wall -I ../core memblock_budget_test.c
 run view_swz_test     -O1 -g -Wall -I ../gfx view_swz_test.c
 run view_u16_test     -O1 -g -Wall -I ../gfx view_u16_test.c -lm
 run target_rows_test  -O1 -g -Wall -I ../gfx target_rows_test.c
+run fetch_bounds_limit_test -O1 -g -Wall fetch_bounds_limit_test.c
+run pass_time_test    -O1 -g -Wall pass_time_test.c
 run pass_count_test   -O1 -g -Wall -I ../gfx pass_count_test.c
 run frame_rates_fast_test -O1 -Wall -I ../ui frame_rates_fast_test.c
 run audiodec_test     -O1 -g -Wall -D_GNU_SOURCE $INC audiodec_test.c ../../third_party/libatrac9/*.c -lpthread -lm
@@ -69,6 +71,7 @@ run addcont_test      -O1 -g -Wall -I ../core addcont_test.c
 run cheats_test       -O1 -g -Wall -I ../core cheats_test.c
 run repatch_test      -O1 -g -Wall -I ../core repatch_test.c -lpthread   # REPATCH-01 (python3: the layering step)
 run usse_regsplit_test $CF -D_GNU_SOURCE $INC usse_regsplit_test.c ../gfx/usse.c ../gfx/usse_spirv.c -lm   # ANDROID-PERF-02 (GPU execution: README)
+run usse_typed_test   $CF -D_GNU_SOURCE $INC usse_typed_test.c ../gfx/usse.c ../gfx/usse_spirv.c -lm   # typed F16 register lanes
 run vk_pcache_test    -O1 -g -Wall vk_pcache_test.c   # ANDROID-PERF-03: the Vulkan pipeline cache file (../platform/sdl-patches)
 run gpu_family_test   -O1 -g -Wall -I ../platform/android/driver gpu_family_test.c   # ANDROID-PERF-08: the driver picker's GPU families
 run vk_caps_test      -O1 -g -Wall -I ../gfx vk_caps_test.c   # ANDROID-PERF-07: Android Vulkan features and fallbacks (stub devices)

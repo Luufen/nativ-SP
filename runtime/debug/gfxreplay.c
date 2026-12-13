@@ -238,6 +238,7 @@ int main(int argc, char **argv) {
 				fprintf(stderr, "draw %d: target %#x fmt %#x  vprog %#x fprog %#x", draws + 1, cur.data, cur.format, d.vprog, d.fprog);
 				if (fl) fprintf(stderr, "  colour: type %d comps %d %s at %d", fl->color_type, fl->color_comps, fl->native_color ? "O" : "PA", fl->color_pa_start);
 				fprintf(stderr, "  blend %d\n", d.blend.present);
+				if (fp && getenv("RECOMP_REPLAY_DIS")) { fprintf(stderr, "fragment program %08x:\n", usse_program_hash(fp)); usse_disassemble(fp, stderr); }   /* RECOMP_REPLAY_DIS=1: its disassembly too (local logs only) */
 			}
 			{	/* RECOMP_REPLAY_SAVE_PROG=hexaddr:path -- a program's GXP bytes out of the capture's memory, for usse_dis / usse_run (see README) */
 				static const char *sp = 0; static int sp_init = 0, sp_done = 0;

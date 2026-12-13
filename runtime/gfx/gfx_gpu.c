@@ -31,6 +31,9 @@
 #include "view_swz.h"
 #include "view_u16.h"
 #include "pass_count.h"
+#include "pass_time.h"
+#include "fetch_bounds_limit.h"
+#include "../platform/sdl-patches/nativ_vk_pass_time.h"
 #include "target_rows.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,6 +43,7 @@
 #include "gfx.h"
 #include "usse.h"
 #include "usse_spirv.h"
+#include "usse_internal.h"   /* Shader size diagnostic: UOp, OP_* */
 #include "viewport_map.h"
 #include "guestwatch.h"
 #include "metrics.h"
@@ -488,6 +492,14 @@ static int vk_pcache_file(char *out, size_t n) {
 	if (!d || (mkdir(d, 0755) && errno != EEXIST)) return 0;
 	snprintf(out, n, "%s/vulkan_pipelines.bin", d); return 1;
 }
+static const NativVkPassTime *pass_time_api;
+
+static int pass_time_requested(void)
+{
+    const char *value = getenv("RECOMP_GPU_PASS_TIME");
+    return value && !strcmp(value, "1");
+}
+
 static SDL_GPUDevice *create_gpu_device(void) {
 	SDL_GPUDevice *d = 0;
 #ifdef __ANDROID__
@@ -507,6 +519,7 @@ static SDL_GPUDevice *create_gpu_device(void) {
 #endif
 		SDL_PropertiesID p = SDL_CreateProperties();
 		SDL_SetBooleanProperty(p, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true);
+		if (pass_time_requested()) SDL_SetBooleanProperty(p, NATIV_VK_PASS_TIME_PROPERTY, true);
 		SDL_SetBooleanProperty(p, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, getenv("RECOMP_GPU_DEBUG_SDL") != 0);   /* (off, as SDL_CreateGPUDevice's was; RECOMP_GPU_DEBUG_SDL=1: SDL's checks -- they stop at an integer-format texture made for sampling, the stencil preload's) */
 		SDL_SetStringProperty(p, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, "vulkan");
 		{ const char *lp = getenv("RECOMP_GPU_LOW_POWER"); if (lp && *lp && *lp != '0') SDL_SetBooleanProperty(p, SDL_PROP_GPU_DEVICE_CREATE_PREFERLOWPOWER_BOOLEAN, true); }   /* (RECOMP_GPU_LOW_POWER=1: SDL picks an integrated GPU where there's one beside a discrete one: a laptop's Radeon, for testing) */
@@ -527,6 +540,7 @@ static SDL_GPUDevice *create_gpu_device(void) {
 	if (!d) {   /* without the Vulkan options above, but still without the features this GPU lacks (SDL_CreateGPUDevice would require them) */
 		SDL_PropertiesID p = SDL_CreateProperties();
 		SDL_SetBooleanProperty(p, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true);
+		if (pass_time_requested()) SDL_SetBooleanProperty(p, NATIV_VK_PASS_TIME_PROPERTY, true);
 		SDL_SetBooleanProperty(p, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, false);
 		android_gpu_features(p, &plan);
 		d = SDL_CreateGPUDeviceWithProperties(p);
@@ -561,6 +575,12 @@ void *gfx_gpu_create_device(void) {
 #ifdef RECOMP_MTL_ARCHIVE
 	if (d && (SDL_GetGPUShaderFormats(d) & SDL_GPU_SHADERFORMAT_METALLIB) && msl_cache_dir() && !msl_salt()) mtl_archive_on = mtl_archive_open(msl_cache_dir(), msl_lib_store);
 #endif
+	if (pass_time_requested()) {
+		pass_time_api = d ? SDL_GetPointerProperty(SDL_GetGPUDeviceProperties(d), NATIV_VK_PASS_TIME_PROPERTY, NULL) : NULL;
+		fprintf(stderr, "    gpu pass time: %s\n", pass_time_api
+			? "enabled (Vulkan timestamp queries)"
+			: "unavailable (needs patched SDL Vulkan and a timestamp-capable graphics queue)");
+	}
 	if (d) fprintf(stderr, "    gpu: %s device %s%s\n", SDL_GetGPUDeviceDriver(d), SDL_GetStringProperty(SDL_GetGPUDeviceProperties(d), SDL_PROP_GPU_DEVICE_NAME_STRING, "?"), vk_fragment_stores ? " (robustBufferAccess, fragmentStoresAndAtomics on)" : "");
 	if (d) {
 		const char *name = SDL_GetStringProperty(SDL_GetGPUDeviceProperties(d), SDL_PROP_GPU_DEVICE_NAME_STRING, "");
@@ -592,6 +612,7 @@ static uint32_t index_at(const GfxDraw *d, uint32_t i) { return d->index_format 
 
 /* ---------------------------------------------------------------- shader modules, per translated program */
 typedef struct { uint32_t addr, hash, hash2; int kind; uint32_t cube_mask, snap_mask; int pa_words; SDL_GPUShader *shader;   /* hash: the program's content; hash2: the vertex program's for a fragment shader (its varyings) */ int ok, pending; int smp_units[16]; int nsmp; int fetch; int ldst_sa[8], nldst, frag_ldst_storage;
+	uint32_t srgb_omit, srgb_sampled;
 	uint32_t layout_hash; int pcf_unit, pcf, points, fzero, motion; int hnext; int low, prebuilt; uint64_t spv_hash, rid; int warm, wrefs, pred; uint64_t wkey; uint64_t lib_key; int on_disk; 	} ShaderEntry;   /* lib_key: its MSL cache file's, while that has no library yet (its first pipeline keeps one: mtl_archive.m); on_disk: that file is kept (not a predicted shader's) */   /* warm: a warm-up build's (outside the table: built, then released once wrefs reaches 0), wkey its key in warm.txt; low: queued behind every build a draw waits for (a shader recipe's prebuild; cleared when a draw wants it: bq_promote); prebuilt: made from a recipe, no draw has used it yet; spv_hash: its module's words (RECOMP_SHADER_RECIPES_VERIFY); rid: its recipe's id (0 none) */   /* pending: a build worker is compiling shader (gpu_async); shader and ok are final once it reads 0 */   /* fzero: a FRAGCOLOR program's blend-unit variant, its usse_fragment_fb_blend class (usse_spirv_set_fetch_zero; fetch 3 or 4), 0 none */   /* points: the point-sprite variant (usse_spirv_set_points) */   /* pcf: the filtered-shadow taps the module was built with (shadow_filter), on pcf_unit */   /* layout_hash: a vertex program's fetch plan (vf_plan: the draw's attribute layout the module decodes itself), 0 for the PA-record variant and for fragment programs */   /* ldst_sa: SA words holding the guest pointers the program's LDSTs read through (SpirvModule.ldst_sa) */   /* fetch: SpirvModule.frag_fetch -- 1 samples the framebuffer copy at binding nsmp, 2 reads it as a framebuffer-fetch input */   /* kind: the colour target's, for fragment programs (-1 vertex); cube_mask: which units are cube maps (baked into the module) */
 /* the shader table: never evicted (pipelines point at their shaders); looked up through a hash of the program's content
  * hash and its vertex program's -- a linear search over a long session's ~1500 variants ran for every draw. 2048 entries
@@ -1121,20 +1142,65 @@ static void recipe_note_pipe(const GfxDraw *d, const ShaderEntry *vs, const Shad
 }
 
 static uint32_t shader_bucket(uint32_t hash, uint32_t hash2, uint32_t layout_hash) { return (hash ^ hash2 * 0x9E3779B1u ^ layout_hash * 0x85EBCA6Bu) % SHADER_HASH; }
-static ShaderEntry *shader_find(uint32_t hash, uint32_t hash2, int kind, uint32_t cube_mask, uint32_t snap_mask, uint32_t layout_hash, int pcf, int points, int fzero) {   /* pcf -1: the shadow filter setting's */
+static ShaderEntry *shader_find(uint32_t hash, uint32_t hash2, int kind, uint32_t cube_mask, uint32_t snap_mask, uint32_t layout_hash, int pcf, int points, int fzero, uint32_t srgb_omit) {   /* pcf -1: the shadow filter setting's */
 	for (int i = shader_head[shader_bucket(hash, hash2, layout_hash)]; i; i = shaders[i - 1].hnext) { ShaderEntry *x = &shaders[i - 1];
 		if (x->hash == hash && x->hash2 == hash2 && x->kind == kind && x->cube_mask == cube_mask && x->snap_mask == snap_mask && x->layout_hash == layout_hash && x->points == points && x->fzero == fzero && x->motion == g_motion_draw
+		    && !((x->srgb_omit ^ srgb_omit) & x->srgb_sampled)
 		    && x->pcf == (pcf >= 0 ? pcf : x->pcf_unit >= 0 && shadow_filter_want() ? 16 : 0)) return x; }
 	return 0;
 }
 /* prog translated into e (its key fields set): the job that builds it (shader_enqueue), 0 if the translation failed */
+
+/* Shader size diagnostic (RECOMP_SHADER_SIZE_LOG=1): one line per translated module with the size of the
+ * original program (decoded micro-ops) and of the SPIR-V the translator emitted for it. Counts only; no program bytes. */
+static void shader_size_log(const UsseProgram *prog, const SpirvModule *m) {
+	static int on = -1; if (on < 0) on = getenv("RECOMP_SHADER_SIZE_LOG") != 0;
+	if (!on || !m->ok || !m->words) return;
+	int np = 0, ns = 0; const UOp *pu = usse_program_code(prog, 0, &np); const UOp *su = usse_program_code(prog, 1, &ns);
+	int active = 0, smp = 0, pck = 0, sactive = 0;
+	for (int i = 0; i < np; i++) { if (pu[i].op != OP_NOP) active++; if (pu[i].op == OP_SMP) smp++; if (pu[i].op == OP_VPCK) pck++; }
+	for (int i = 0; i < ns; i++) if (su[i].op != OP_NOP) sactive++;
+	unsigned insts = 0, body = 0, sample = 0, ext = 0, bitcast = 0, bitop = 0, sel = 0, farith = 0, iarith = 0, conv = 0, load = 0, store = 0, access = 0, comp = 0, cmp = 0;
+	int in_fn = 0;
+	for (uint32_t i = 5; i < m->nwords; ) {
+		uint32_t w = m->words[i], wc = w >> 16, op = w & 0xffff;
+		if (!wc) break;
+		insts++;
+		if (op == 54) in_fn = 1;
+		if (in_fn) {
+			body++;
+			if ((op >= 87 && op <= 98)) sample++;
+			else if (op == 12) ext++;
+			else if (op == 124) bitcast++;
+			else if (op >= 194 && op <= 205) bitop++;
+			else if (op == 169) sel++;
+			else if (op == 127 || op == 129 || op == 131 || op == 133 || op == 136 || op == 142 || op == 148) farith++;
+			else if (op == 128 || op == 130 || op == 132) iarith++;
+			else if (op >= 109 && op <= 115) conv++;
+			else if (op == 61) load++;
+			else if (op == 62) store++;
+			else if (op == 65 || op == 66) access++;
+			else if (op >= 77 && op <= 82) comp++;
+			else if (op >= 164 && op <= 191) cmp++;
+		}
+		i += wc;
+	}
+	unsigned sc[USSE_SPIRV_NSRC]; usse_spirv_src_counts(sc);   /* the same body by emitting helper */
+	fprintf(stderr, "shader-size hash=%08x frag=%d uops=%d active=%d smp=%d vpck=%d sec=%d words=%u insts=%u body=%u sample=%u ext=%u bitcast=%u bitop=%u select=%u farith=%u iarith=%u conv=%u load=%u store=%u access=%u composite=%u compare=%u"
+	        " src_op=%u src_f2h=%u src_h2f=%u src_conv=%u src_regr=%u src_regw=%u src_srgb=%u src_sample=%u src_prolog=%u src_epilog=%u src_flow=%u\n",
+	        usse_program_hash(prog), usse_is_fragment(prog), np, active, smp, pck, sactive, m->nwords, insts, body, sample, ext, bitcast, bitop, sel, farith, iarith, conv, load, store, access, comp, cmp,
+	        sc[0], sc[1], sc[2], sc[3], sc[4], sc[5], sc[6], sc[7], sc[8], sc[9], sc[10]);
+}
 static int shader_translate(ShaderEntry *e, const UsseProgram *prog, const UsseVertexLayout *vl, const UsseFragLayout *fl, const uint32_t sa_tex_unit[256], const UsseVfLayout *vf, ShaderJob *sj) {
 	int smp_units[16], nsmp = 0;
 	fetch_mode(); canon_vary_on();   /* (sets the translator's FRAGCOLOR mode and varying layout before its first module) */
 	uint64_t tb0 = us_now();
 	usse_spirv_set_pcf(e->pcf ? e->pcf_unit : -1, e->pcf); usse_spirv_set_points(e->points); usse_spirv_set_fetch_zero(e->fzero >= USSE_FB_LERP_KEEP ? 2 : e->fzero ? 1 : 0); usse_spirv_set_motion(e->motion);
 	{ static long pf = -1; if (pf < 0) { const char *v = getenv("RECOMP_PROBE_FPROG"); pf = v ? (long)strtoul(v, 0, 16) : 0; } usse_spirv_set_probe_off(pf && (uint32_t)pf != e->addr); }   /* RECOMP_PROBE_FPROG=<hex addr>: probe that fragment program only, so the textures and framebuffer it reads stay real */
+	usse_spirv_set_srgb_possible(~e->srgb_omit);
 	SpirvModule m = usse_spirv_translate(prog, vl, fl, sa_tex_unit, 16, smp_units, &nsmp, e->kind < 0 ? 0 : e->kind, e->cube_mask, e->snap_mask, vf);
+	usse_spirv_set_srgb_possible(UINT32_MAX);
+	shader_size_log(prog, &m);
 	usse_spirv_set_pcf(-1, 0); usse_spirv_set_points(0); usse_spirv_set_probe_off(0); usse_spirv_set_fetch_zero(0); usse_spirv_set_motion(0);
 	uint64_t tb1 = us_now(); t_shader_xlate += tb1 - tb0;
 	if (!m.ok) { fprintf(stderr, "    gpu: %#x: %s\n", e->addr, m.err); usse_spirv_free(&m); return 0; }
@@ -1146,6 +1212,8 @@ static int shader_translate(ShaderEntry *e, const UsseProgram *prog, const UsseV
 	int is_frag = usse_is_fragment(prog);
 	e->fetch = m.frag_fetch; e->nldst = m.nldst_sa; e->frag_ldst_storage = m.frag_ldst_storage; e->pa_words = m.pa_words; memcpy(e->ldst_sa, m.ldst_sa, sizeof e->ldst_sa);
 	e->nsmp = nsmp; memcpy(e->smp_units, smp_units, sizeof smp_units);
+	e->srgb_sampled = 0;
+	for (int i = 0; i < nsmp; i++) e->srgb_sampled |= UINT32_C(0x00010001) << smp_units[i];
 	e->spv_hash = hash_bytes(m.words, 4 * (size_t)m.nwords);
 	*sj = (ShaderJob){ e, m, is_frag, nsmp + (m.frag_fetch == 1) + (is_frag && !m.frag_ldst_storage ? m.nldst_sa : 0), is_frag ? (m.nldst_sa ? 1 : 0) : (m.nldst_sa || vs_layout_uniform() ? 2 : 1), e->addr, tb0, tb1 - tb0, 0 };   /* the framebuffer copy is one more sampler, and a fragment program's target-backed LDST windows are sampled images; a framebuffer-fetch input is none */
 	{ const uint64_t w[4] = { e->spv_hash, (uint64_t)sj->is_frag, (uint64_t)sj->nsmp, (uint64_t)sj->nsbuf }; e->wkey = hash_bytes(w, sizeof w); }   /* (its key in the shader recipes' warm.txt: the MSL cache's -- the module and its bindings) */
@@ -1158,12 +1226,13 @@ static void shader_enqueue(const ShaderJob *sj, int low) {   /* (the worker owns
 }
 /* a new entry and its build (queued with gpu_async); low: a shader recipe's prebuild (bq_head[2]) */
 static ShaderEntry *shader_new(uint32_t addr, const UsseProgram *prog, uint32_t hash, uint32_t hash2, const UsseVertexLayout *vl, const UsseFragLayout *fl, const uint32_t sa_tex_unit[256], int kind, uint32_t cube_mask, uint32_t snap_mask,
-                               const UsseVfLayout *vf, uint32_t layout_hash, int pcf_unit, int pcf, int points, int fzero, int low) {
+                               const UsseVfLayout *vf, uint32_t layout_hash, int pcf_unit, int pcf, int points, int fzero, int low, uint32_t srgb_omit) {
 	if (nshaders >= MAXSHADER) { static int said; if (!said++) fprintf(stderr, "    gpu: the shader table is full (%d): new programs go to the software path\n", MAXSHADER); return 0; }
 	if (!low) n_shader_builds++;
 	if (trace_sync()) fprintf(stderr, "gpu trace: shader built for %#x hash %08x/%08x kind %d (%d so far)%s\n", addr, hash, hash2, kind, nshaders + 1, low ? " (recipe)" : "");
 	const uint32_t bucket = shader_bucket(hash, hash2, layout_hash);
 	ShaderEntry *e = &shaders[nshaders++]; memset(e, 0, sizeof *e); e->hnext = shader_head[bucket]; shader_head[bucket] = nshaders; e->addr = addr; e->hash = hash; e->hash2 = hash2; e->kind = kind; e->cube_mask = cube_mask; e->snap_mask = snap_mask; e->layout_hash = layout_hash;
+	e->srgb_omit = srgb_omit; e->srgb_sampled = UINT32_MAX;
 	e->pcf_unit = pcf_unit; e->pcf = pcf; e->points = points; e->fzero = fzero; e->motion = g_motion_draw; e->low = e->prebuilt = low;
 	ShaderJob sj;
 	if (shader_translate(e, prog, vl, fl, sa_tex_unit, vf, &sj)) shader_enqueue(&sj, low);
@@ -1183,7 +1252,7 @@ static void recipe_used_shader(ShaderEntry *x, uint32_t addr, const UsseProgram 
 }
 
 static ShaderEntry *get_shader(uint32_t addr, const UsseProgram *prog, const UsseProgram *vprog, const UsseVertexLayout *vl, const UsseFragLayout *fl, const uint32_t sa_tex_unit[256], int kind, uint32_t cube_mask, uint32_t snap_mask,
-                               const UsseVfLayout *vf, uint32_t layout_hash) {   /* vf/layout_hash: a vertex program's GPU-side fetch plan (vf_plan), null/0 for the CPU packer's records (and fragment programs) */
+                               const UsseVfLayout *vf, uint32_t layout_hash, uint32_t srgb_omit) {   /* vf/layout_hash: a vertex program's GPU-side fetch plan (vf_plan), null/0 for the CPU packer's records (and fragment programs) */
 	uint32_t hash = usse_program_hash(prog), hash2 = vprog && !canon_vary_on() ? usse_program_hash(vprog) : 0;
 	const int target_kind_of_draw = kind;
 	usse_spirv_key(prog, fl, sa_tex_unit, &kind, &cube_mask, &snap_mask);   /* (only what changes the module: one shader for the variants that don't) */
@@ -1194,14 +1263,14 @@ static ShaderEntry *get_shader(uint32_t addr, const UsseProgram *prog, const Uss
 		if (nl) { static uint32_t seen[256]; static int ns; int s = 0; for (int i = 0; i < ns; i++) s |= seen[i] == addr; if (!s && ns < 256) { seen[ns++] = addr; fprintf(stderr, "    gpu: NATIVECOLOR fragment %#x kind %#x%s\n", addr, kind, fl->frag_color_used ? " (reads the framebuffer)" : ""); } }
 	}
 	int pcf_unit = kind >= 0 ? shadow_unit(addr, hash) : -1, pcf = pcf_unit >= 0 && shadow_filter_want() ? 16 : 0;   /* (fragment programs: kind is the target's) */
-	ShaderEntry *x = shader_find(hash, hash2, kind, cube_mask, snap_mask, layout_hash, pcf, g_points_draw, g_fzero_draw);
+	ShaderEntry *x = shader_find(hash, hash2, kind, cube_mask, snap_mask, layout_hash, pcf, g_points_draw, g_fzero_draw, srgb_omit);
 	if (x) {
 		if (x->prebuilt) recipe_used_shader(x, addr, prog, vl, fl, sa_tex_unit, vf);
 		if (x->low) { x->low = 0; if (shader_pending(x)) bq_promote(x, 0); }
 		return x;
 	}
-	ShaderEntry *e = shader_new(addr, prog, hash, hash2, vl, fl, sa_tex_unit, kind, cube_mask, snap_mask, vf, layout_hash, pcf_unit, pcf, g_points_draw, g_fzero_draw, 0);
-	if (e && !e->motion && (shader_pending(e) || e->ok)) recipe_note_shader(e, usse_is_fragment(prog), sa_tex_unit, vf);   /* (motion variants aren't recorded: the motion pass is a setting) */
+	ShaderEntry *e = shader_new(addr, prog, hash, hash2, vl, fl, sa_tex_unit, kind, cube_mask, snap_mask, vf, layout_hash, pcf_unit, pcf, g_points_draw, g_fzero_draw, 0, srgb_omit);
+	if (e && !e->motion && !(e->srgb_omit & e->srgb_sampled) && (shader_pending(e) || e->ok)) recipe_note_shader(e, usse_is_fragment(prog), sa_tex_unit, vf);   /* (motion variants aren't recorded: the motion pass is a setting) */
 	if (e && kind >= 0 && rc.warm_phase == 5 && rc.p_frag && e->wkey && !*rc_slot(e->wkey ^ WTAG_S)) {   /* a fragment shader neither predicted nor built before, after the predicted pass: say how it differs */
 		static uint32_t told[256]; static int ntold; int seen = 0;
 		for (int i = 0; i < ntold; i++) seen |= told[i] == hash;
@@ -1363,6 +1432,74 @@ static void tex_release_samplers(TexEntry *e) {
 /* RECOMP_GPU_PASS_COUNT=1 (pass_count.h, ANDROID-PERF-04): the breaks of an open scene's render pass, printed every 60 presents */
 static PassCount pass_count;
 static int pass_count_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("RECOMP_GPU_PASS_COUNT"); v = e && *e && *e != '0'; } return v; }
+/* Presentation closes a frame on the renderer thread. SDL's submit lock
+ * serializes completions, and the pending counter publishes the results. */
+typedef struct {
+	PassTimeTotal total;
+	unsigned pending, failed, skipped, used;
+	uint64_t frame, wall_ms, flush_us, record_us;
+} GpuPassTimeFrame;
+static GpuPassTimeFrame pass_time_frames[32];
+
+static void pass_time_done(void *userdata, const Uint64 *ticks, const Uint32 *tags,
+                           Uint32 count, Uint32 bits, float period_ns)
+{
+	GpuPassTimeFrame *frame = userdata;
+	if (!pt_accumulate(&frame->total, ticks, tags, count, bits, period_ns)) frame->failed++;
+	__atomic_sub_fetch(&frame->pending, 1, __ATOMIC_RELEASE);
+}
+
+static GpuPassTimeFrame *pass_time_frame(void)
+{
+	GpuPassTimeFrame *frame = &pass_time_frames[gpu_frame_no % SDL_arraysize(pass_time_frames)];
+	if (frame->used && frame->frame != gpu_frame_no) return NULL;
+	if (!frame->used) {
+		memset(frame, 0, sizeof(*frame));
+		frame->frame = gpu_frame_no;
+		frame->used = 1;
+	}
+	return frame;
+}
+
+static void pass_time_begin(SDL_GPUCommandBuffer *cmd, unsigned capacity)
+{
+	if (!pass_time_api) return;
+	GpuPassTimeFrame *frame = pass_time_frame();
+	if (!frame) return;
+	if (cmd && pass_time_api->begin(cmd, capacity, pass_time_done, frame))
+		__atomic_add_fetch(&frame->pending, 1, __ATOMIC_RELAXED);
+	else
+		frame->skipped++;
+}
+
+static void pass_time_mark(SDL_GPUCommandBuffer *cmd, PassTimeKind kind)
+{
+	if (pass_time_api && cmd) pass_time_api->mark(cmd, kind);
+}
+
+static void pass_time_present(void)
+{
+	if (!pass_time_api) return;
+	GpuPassTimeFrame *current = pass_time_frame();
+	if (current) current->wall_ms = SDL_GetTicks();
+	else fprintf(stderr, "    gpu pass time: frame=%llu dropped (query backlog)\n",
+	             (unsigned long long)gpu_frame_no);
+	for (unsigned i = 0; i < SDL_arraysize(pass_time_frames); i++) {
+		GpuPassTimeFrame *frame = &pass_time_frames[i];
+		if (!frame->used || __atomic_load_n(&frame->pending, __ATOMIC_ACQUIRE)) continue;
+		const PassTimeTotal *t = &frame->total;
+		fprintf(stderr, "    gpu pass time: frame=%llu wall_ms=%llu scene_ms=%.3f/%u view_ms=%.3f/%u "
+		        "motion_ms=%.3f/%u fragcolor_ms=%.3f/%u ring_upload_ms=%.3f/%u "
+		        "fragcolor_gap_ms=%.3f other_gap_ms=%.3f cpu_flush_ms=%.3f cpu_record_ms=%.3f lost=%u\n",
+		        (unsigned long long)frame->frame, (unsigned long long)frame->wall_ms,
+		        t->ns[PT_SCENE] / 1e6, t->count[PT_SCENE], t->ns[PT_VIEW] / 1e6, t->count[PT_VIEW],
+		        t->ns[PT_MOTION] / 1e6, t->count[PT_MOTION], t->ns[PT_FRAGCOLOR] / 1e6, t->count[PT_FRAGCOLOR],
+		        t->ns[PT_UPLOAD] / 1e6, t->count[PT_UPLOAD], t->ns[PT_FRAGCOLOR_GAP] / 1e6, t->ns[PT_GAP] / 1e6,
+		        frame->flush_us / 1e3, frame->record_us / 1e3, frame->failed + frame->skipped);
+		frame->used = 0;
+	}
+}
+
 static void pass_count_upload(void);   /* (below, with the batch) */
 /* a texture decoded from memory a GPU target has since been downloaded over: decode it again */
 static void textures_invalidate(uint32_t lo, uint32_t hi) {
@@ -3065,10 +3202,10 @@ static void current_write_bounds(int *x0, int *y0, int *x1, int *y1) {
 }
 enum { SCENE_READ_NONE, SCENE_READ_SNAPSHOT, SCENE_READ_LIVE };
 static int scene_region_read(const GfxTexture *tex) {
-	if (!scene_entry || scene_entry == &scratch_entry || !tex || !tex->data) return SCENE_READ_NONE;
+	if (!scene_entry || scene_entry == &scratch_entry || !tex || !tex->data || tex->data < scene_entry->addr) return SCENE_READ_NONE;
 	GfxTarget tg = target_entry_as_gfx(scene_entry);
 	uint32_t bpp = (uint32_t)gfx_target_bpp(&tg), pitch = bpp * scene_entry->width;
-	if (!bpp || !pitch || tex->data < scene_entry->addr || tex->data >= scene_entry->addr + pitch * scene_entry->height) return SCENE_READ_NONE;
+	if (!bpp || !pitch || tex->data >= scene_entry->addr + pitch * scene_entry->height) return SCENE_READ_NONE;
 	uint32_t off = tex->data - scene_entry->addr;
 	int ty0 = (int)(off / pitch), tx0 = (int)((off % pitch) / bpp), tx1 = tx0 + tex->width, ty1 = ty0 + tex->height;
 	int wx0, wy0, wx1, wy1; current_write_bounds(&wx0, &wy0, &wx1, &wy1);
@@ -4355,6 +4492,7 @@ static int view_render(TexEntry *v, SDL_GPUTexture *src, int from_depth, const V
 	 * buffer when no draw is pending (8 a frame there), in draw order otherwise */
 	if (!batch_add_view(v->tex, src, from_depth, u)) {
 		SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(gpu());
+		pass_time_begin(cmd, 2);
 		view_pass(cmd, v->tex, src, from_depth, u);
 		SDL_SubmitGPUCommandBuffer(cmd);
 	}
@@ -4427,24 +4565,34 @@ static TexEntry *target_view(const GfxTexture *tex, TargetEntry **exact) {
 		if (scene_snap) snap = 1;
 		else if (!scene_entry->self_read) { scene_entry->self_read = 1; fprintf(stderr, "    gpu: target %#x %ux%u read under its own draw (texture %#x %ux%u, draw bounds %d,%d-%d,%d): its scenes start from guest memory\n", scene_entry->addr, scene_entry->width, scene_entry->height, tex->data, tex->width, tex->height, cur_bx0, cur_by0, cur_bx1, cur_by1); }
 	}
-	uint32_t span = tex_span(tex), xhi = tex->data + (span ? span : 4u * tex->width * tex->height);   /* the bytes it reads (a generous 16 a texel, as before, reached past small textures into the next target) */
-	TargetEntry *best = 0; DepthEntry *dbest = 0;
+	TargetEntry *best = NULL;
 	for (int ti = 0; ti < ntargets; ti++) {   /* the newest target holding the texture's first texel */
-		TargetEntry *te2 = &targets[ti]; if (!te2->color) continue;
-		GfxTarget tg = target_entry_as_gfx(te2);
-		uint32_t thi = te2->addr + (uint32_t)gfx_target_bpp(&tg) * te2->width * te2->height;
-		if (tex->data < te2->addr || tex->data >= thi) continue;
-		if (!best || te2->gen > best->gen) best = te2;
-		te2->sampled = 1;
+		TargetEntry *target = &targets[ti];
+		if (!target->color || tex->data < target->addr) continue;
+		if (tex->data >= target->addr + target_bytes(target)) continue;
+		if (!best || target->gen > best->gen) best = target;
+		target->sampled = 1;
 	}
-	const int x8u24 = (tex->format & 0xff000000u) == 0x15000000u;
-	for (int i = 0; i < MAXDEPTHG; i++) {   /* the newest depth surface starting at the texture (an X8U24 one: or in its first two sample rows, the next sample of an MSAA surface's pixel -- Killzone reads its 4X pass's depth at +0 and +4) */
-		DepthEntry *de = &depthsg[i]; if (!de->tex || (de->key != tex->data && !(x8u24 && tex->data > de->key && tex->data - de->key < 8u * de->ds_stride))) continue;
-		if (!dbest || de->gen > dbest->gen) dbest = de;
+
+	DepthEntry *dbest = NULL;
+	const uint32_t tex_base = tex->format & 0xff000000u;
+	const int x8u24 = tex_base == 0x15000000u;
+	/* Only X8U24 and U16 can read depth. X8U24 can address an MSAA sample
+	 * within the first two rows, including a nonzero sample offset. */
+	if (x8u24 || tex_base == 0x09000000u) {
+		for (int i = 0; i < MAXDEPTHG; i++) {
+			DepthEntry *depth = &depthsg[i];
+			if (!depth->tex || (depth->key != tex->data &&
+			    !(x8u24 && tex->data > depth->key && tex->data - depth->key < 8u * depth->ds_stride))) continue;
+			if (!dbest || depth->gen > dbest->gen) dbest = depth;
+		}
 	}
-	int d16 = dbest && dbest->fmt == 0x02444000u;   /* a D16 surface, read back as a U16 texture (Unit 13's shadow atlas) */
-	if (dbest && (tex->format & 0xff000000u) != (d16 ? 0x09000000u : 0x15000000u)) dbest = 0;   /* only an X8U24 (or, of D16, a U16) texture reads a depth surface; a scratch depth over a colour target's memory (Unit 13's final pass, never stored) doesn't make that memory depth */
-	if (!best && !dbest) return 0;   /* (after the filter: a depth surface it ruled out, with no colour target here, went on to read best->kind of a null best -- Uncharted, right after an F2 had dropped every target) */
+	const int d16 = dbest && dbest->fmt == 0x02444000u;
+	if (dbest && tex_base != (d16 ? 0x09000000u : 0x15000000u)) dbest = NULL;
+	if (!best && !dbest) return NULL;
+
+	uint32_t span = tex_span(tex);
+	uint32_t xhi = tex->data + (span ? span : 4u * tex->width * tex->height);
 	int ex = best && best->addr == tex->data && (best->kind == TK_U8 || best->kind == TK_U8S) && (best->format & 0xF1800000u) == 0 && ((best->format >> 20) & 3) == 0
 	         && (tex->format & ~0x30000u) == 0x0c000000u && ((tex->u_mode >> 4) & 3) == 0 && tex->width == best->width && tex->height == best->height;   /* (the texture's gamma bits aside: the shader's sRGB masks handle them) */
 	{	/* RECOMP_GPU_TRACE_ADDR=hexaddr: a texture over that address -- which target or depth surface it resolves to, every
@@ -4578,6 +4726,23 @@ static int sprite_quad(const GfxDraw *d) {
 	{ static int told; if (found && !told++) fprintf(stderr, "    gpu: sprite quads (vprog %#x): REPEAT sampled as CLAMP%s\n", d->vprog, getenv("RECOMP_GPU_SPRITE_NEAREST") ? ", point-sampled" : ""); }
 	return found;
 }
+static int texture_gamma(const GfxTexture *tex) {
+	return GFX_TEX_GAMMA(tex->format) && !tex_wide(tex->format);
+}
+
+/* Binding only requests decode for gamma descriptors, or encode for linear descriptors.
+ * A target-backed view still determines whether the remaining correction runs. */
+static uint32_t fragment_srgb_omit(const GfxTexture tex[16]) {
+	static int enabled = -1;
+	if (enabled < 0) { const char *opt = getenv("RECOMP_GPU_SRGB_SPEC"); enabled = opt && *opt == '1'; }
+	if (!enabled) return 0;
+	uint32_t possible = 0;
+	for (int unit = 0; unit < 16; unit++) {
+		if (tex[unit].data) possible |= 1u << (unit + (texture_gamma(&tex[unit]) ? 0 : 16));
+	}
+	return ~possible;
+}
+
 static void bind_unit(const GfxTexture *tex, int unit, SDL_GPUTextureSamplerBinding *b, uint32_t *srgb_dec, uint32_t *srgb_enc, uint32_t *scaled_units, const char *stage, uint32_t prog, int slot) {
 	/* render-to-texture: a texture over memory a GPU scene has rendered into (offscreen
 	 * then composite; or, as Unit 13 does, a surface read back in other formats and
@@ -4603,7 +4768,7 @@ static void bind_unit(const GfxTexture *tex, int unit, SDL_GPUTextureSamplerBind
 		if (stage[0] == 'f') { unit_sx[unit] = src_target ? src_target->sx : te->sx; unit_sy[unit] = src_target ? src_target->sy : te->sy; }
 	}
 	if (tex && tex->data && unit >= 0 && unit < 16) {   /* sRGB: a gamma texture over plain data decodes in the shader; a non-gamma one over an sRGB target re-encodes what the GPU decoded */
-		int tg = GFX_TEX_GAMMA(tex->format) && !tex_wide(tex->format), st = (src_target && src_target->kind == TK_U8S) || (te && te->view_src && te->vlinear);
+		int tg = texture_gamma(tex), st = (src_target && src_target->kind == TK_U8S) || (te && te->view_src && te->vlinear);
 		if (tg && !st) *srgb_dec |= 1u << unit;
 		if (!tg && st) *srgb_enc |= 1u << unit;
 	}
@@ -4664,6 +4829,7 @@ static struct {
 } batch;
 static uint64_t t_flush;   /* every flush's time, counted into t_total by batch_flush itself wherever it happens (gfx_gpu_draw leaves the nested ones out of its own) */
 static uint32_t n_batch_additive;   /* this frame's FRAGCOLOR draws blended ONE/ONE instead of copied (gfx_gpu_draw) */
+static unsigned n_fetch_grouped;   /* scene pass breaks removed by grouping disjoint copies */
 static uint32_t n_fetch_narrowed;   /* this frame's FRAGCOLOR copies narrowed to their draw's extent (fetch_narrow) */
 static uint32_t n_batch_cmd, n_batch_pass, n_batch_draws, n_batch_fetch, n_batch_views, n_views_hoisted, n_views_inorder, n_views_alone;   /* the view passes: at the head of the scene's command buffer, in draw order (a render-pass split), in their own command buffer (RECOMP_GPU_VIEW_HOIST=0) */
 static struct { const char *why; uint32_t n; } flush_why[16]; static int n_flush_why;
@@ -4715,7 +4881,25 @@ static void fetch_apply(struct FetchJob *f, BatchEvent *e) {
 	n_fetch_narrowed++;
 }
 static void fetch_narrow(const GfxDraw *d, const ShaderEntry *vs, BatchEvent *e, uint32_t vw, int sx0, int sy0, int sx1, int sy1) {
-	static int lim = -1; if (lim < 0) { const char *v = getenv("RECOMP_FETCH_BBOX_MAX"); lim = v ? atoi(v) : 384; if (lim > GFX_BOUNDS_MAX) lim = GFX_BOUNDS_MAX; }
+	static int lim = -1;
+	if (lim < 0) {
+		const char *model = NULL, *backend = NULL, *device = NULL;
+		int custom_driver = 0;
+#ifdef __ANDROID__
+		model = getenv("NATIV_ANDROID_MODEL");
+		if (model && getenv("RECOMP_FETCH_BBOX_MAX_TAB_S7")) {
+			SDL_GPUDevice *d = gpu();
+			if (d) {
+				backend = SDL_GetGPUDeviceDriver(d);
+				device = SDL_GetStringProperty(SDL_GetGPUDeviceProperties(d), SDL_PROP_GPU_DEVICE_NAME_STRING, NULL);
+			}
+			custom_driver = getenv("NATIV_CUSTOM_VULKAN") != NULL;
+		}
+#endif
+		lim = fetch_bounds_limit(getenv("RECOMP_FETCH_BBOX_MAX"), getenv("RECOMP_FETCH_BBOX_MAX_DEFAULT"),
+		                         getenv("RECOMP_FETCH_BBOX_MAX_TAB_S7"), model, backend, device, custom_driver);
+		if (lim > GFX_BOUNDS_MAX) lim = GFX_BOUNDS_MAX;
+	}
 	if (fn_threads < 0) {
 		const char *v = getenv("RECOMP_FETCH_BBOX_THREADS"); int nc = plat_cpu_count() / 2; fn_threads = v ? atoi(v) : nc < 1 ? 1 : nc > 4 ? 4 : nc;
 		for (int i = 0; i < fn_threads; i++) { pthread_t t; if (pthread_create(&t, 0, fn_worker, 0)) { fn_threads = i; break; } pthread_detach(t); }
@@ -4760,6 +4944,7 @@ static BatchEvent *batch_event(void) {
 /* view_render's pass, into whichever command buffer: the full-screen triangle decoding src into dst */
 static void view_pass(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *dst, SDL_GPUTexture *src, int from_depth, const ViewU *u) {
 	SDL_GPUColorTargetInfo ct = { .texture = dst, .load_op = SDL_GPU_LOADOP_DONT_CARE, .store_op = SDL_GPU_STOREOP_STORE };
+	pass_time_mark(cmd, PT_START);
 	SDL_GPURenderPass *rp = SDL_BeginGPURenderPass(cmd, &ct, 1, 0);
 	if (pass_count_on()) pc_other_pass(&pass_count);
 	int baked; SDL_BindGPUGraphicsPipeline(rp, view_pipeline_for(from_depth, u, &baked));   /* RECOMP_GPU_VIEW_FAST: a per-view baked pipeline (no uniform buffer -- u is baked into it) or the general one at u's format */
@@ -4767,6 +4952,7 @@ static void view_pass(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *dst, SDL_GPUTex
 	if (!baked) SDL_PushGPUFragmentUniformData(cmd, 0, u, sizeof *u);
 	SDL_DrawGPUPrimitives(rp, 3, 1, 0, 0);
 	SDL_EndGPURenderPass(rp);
+	pass_time_mark(cmd, PT_VIEW);
 }
 /* ---------------------------------------------------------------- GXM transfers on the GPU
  * sceGxmTransferDownscale (gxm_sony.c) runs on the CPU over guest memory, so a source the GPU drew had to come down first (a
@@ -4931,16 +5117,71 @@ static void hud_layout(void) {
 		n_hud_draws++;
 	}
 }
+static int group_fetches_on(void) {
+	static int on = -1;
+	if (on < 0) {
+		const char *option = getenv("RECOMP_GPU_GROUP_FETCH");
+		const char *driver = option && *option == '1' ? SDL_GetGPUDeviceDriver(gpu()) : NULL;
+		on = driver && !strcmp(driver, "vulkan");
+	}
+	return on;
+}
+
+static int is_scene_fetch(const BatchEvent *event) {
+	if (event->view || event->src != batch.color || !event->dst || !event->w || !event->h ||
+	    event->pos < 0 || event->pos >= batch.n) return 0;
+	const BatchDraw *draw = &batch.d[event->pos];
+	if (!draw->pipe || !draw->pipe->fetch || draw->hud) return 0;
+	for (int i = 0; i < draw->ntsb; i++) {
+		if (draw->tsb[i].texture == event->dst) return 1;
+	}
+	return 0;
+}
+
+static int fetch_rects_overlap(const BatchEvent *a, const BatchEvent *b) {
+	return a->x < (uint64_t)b->x + b->w && b->x < (uint64_t)a->x + a->w &&
+	       a->y < (uint64_t)b->y + b->h && b->y < (uint64_t)a->y + a->h;
+}
+
+/* A fetch samples the saved color at its own fragment. For consecutive draws
+ * with disjoint bounds, earlier draws cannot affect later copies. Move those
+ * copies before the first draw so the draws share a render pass. */
+static unsigned batch_group_fetches(void) {
+	unsigned moved = 0;
+	for (int first = 0; first < batch.nev; ) {
+		BatchEvent *lead = &batch.ev[first];
+		int next = first + 1;
+		if (is_scene_fetch(lead)) {
+			for (; next < batch.nev; next++) {
+				const BatchEvent *event = &batch.ev[next];
+				if (!is_scene_fetch(event) || event->dst != lead->dst ||
+				    event->pos - lead->pos != next - first) break;
+				int prior = first;
+				while (prior < next && !fetch_rects_overlap(event, &batch.ev[prior])) prior++;
+				if (prior != next) break;
+			}
+			for (int i = first + 1; i < next; i++) batch.ev[i].pos = lead->pos;
+			moved += (unsigned)(next - first - 1);
+		}
+		first = next;
+	}
+	return moved;
+}
+
 static void batch_flush_body(const char *why);
 static void batch_flush(const char *why) {
 	if (batch_flushing) { static int said; if (!said++) fprintf(stderr, "    gpu: batch_flush (%s) called from inside batch_flush: ignored (a bug: report it)\n", why); return; }
+	GpuPassTimeFrame *frame = pass_time_api && (batch.n || batch.nev) ? pass_time_frame() : NULL;
+	uint64_t start = frame ? plat_now_us() : 0;
 	batch_flushing = 1; batch_flush_body(why); batch_flushing = 0;
+	if (frame) frame->flush_us += plat_now_us() - start;
 	if (nview_released) view_released_free();   /* evicted view variants: nothing unsubmitted binds them now */
 }
 static void batch_flush_body(const char *why) {
 	fetch_join();
 	if (!batch.n && !batch.nev) return;   /* (events alone -- a scene whose views were built but whose draws never reached the GPU -- still go: their consumer may be a later scene) */
 	hud_layout();
+	if (batch.nev > 1 && group_fetches_on()) n_fetch_grouped += batch_group_fetches();
 	for (int i = 0; i < batch.n; i++) if (pipeline_pending(batch.d[i].pipe)) build_wait(&batch.d[i].pipe->pending);   /* (gpu_overlap: recorded while building, all in flight at once) */
 	uint64_t t0 = us_now();
 	{ int i; for (i = 0; i < n_flush_why; i++) if (flush_why[i].why == why) break;
@@ -4950,6 +5191,12 @@ static void batch_flush_body(const char *why) {
 	n_batch_cmd++; n_batch_draws += (uint32_t)batch.n;
 	const char *pc_inside = 0;   /* what ended the scene's render pass inside this command buffer */
 	SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(gpu());
+	GpuPassTimeFrame *timed = pass_time_api ? pass_time_frame() : NULL;
+	uint64_t recording = timed ? plat_now_us() : 0;
+	if (timed) {
+		unsigned max_events = (NATIV_VK_PASS_TIME_MAX_MARKS - 6) / 4;
+		pass_time_begin(cmd, (unsigned)batch.nev <= max_events ? 4u * (unsigned)batch.nev + 6u : 0);
+	}
 	t_acq += us_now() - t0;
 	uint64_t tc0 = us_now();
 	uint32_t vlo = ~0u, vhi = 0, ilo = ~0u, ihi = 0;   /* bytes; the fence below remembers them (ring_fence_add) */
@@ -4959,16 +5206,20 @@ static void batch_flush_body(const char *why) {
 			if (b->vring_off < vlo) vlo = b->vring_off; if (b->vring_off + b->vbytes > vhi) vhi = b->vring_off + b->vbytes;
 			if (b->indexed) { if (b->iring_off < ilo) ilo = b->iring_off; if (b->iring_off + b->ibytes > ihi) ihi = b->iring_off + b->ibytes; }
 		}
+		pass_time_mark(cmd, PT_START);
 		SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
 		{ SDL_GPUTransferBufferLocation s = { .transfer_buffer = vring_xfer, .offset = vlo }; SDL_GPUBufferRegion r = { .buffer = vring, .offset = vlo, .size = vhi - vlo }; SDL_UploadToGPUBuffer(cp, &s, &r, false); }   /* its own region of the ring: nothing else in flight touches it */
 		if (ihi > ilo) { SDL_GPUTransferBufferLocation s = { .transfer_buffer = iring_xfer, .offset = ilo }; SDL_GPUBufferRegion r = { .buffer = iring, .offset = ilo, .size = ihi - ilo }; SDL_UploadToGPUBuffer(cp, &s, &r, false); }
 		if (bw_hi > bw_lo) { SDL_GPUTransferBufferLocation s = { .transfer_buffer = wring_xfer, .offset = 4 * bw_lo }; SDL_GPUBufferRegion r = { .buffer = wring, .offset = 4 * bw_lo, .size = 4 * (bw_hi - bw_lo) }; SDL_UploadToGPUBuffer(cp, &s, &r, false); }   /* the windows this batch placed (a wrap flushes first: one region) */
 		if (batch.nq) { SDL_GPUTransferBufferLocation s = { .transfer_buffer = qzero, .offset = 0 }; SDL_GPUBufferRegion r = { .buffer = qbuf, .offset = 0, .size = 4u * (uint32_t)batch.nq }; SDL_UploadToGPUBuffer(cp, &s, &r, false); }   /* its visibility counters from 0 */
 		SDL_EndGPUCopyPass(cp);
+		pass_time_mark(cmd, PT_UPLOAD);
 	} else if (bw_hi > bw_lo) {   /* windows placed for draws that went to the software path after all: up anyway, a later draw may reuse them */
+		pass_time_mark(cmd, PT_START);
 		SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
 		SDL_GPUTransferBufferLocation s = { .transfer_buffer = wring_xfer, .offset = 4 * bw_lo }; SDL_GPUBufferRegion r = { .buffer = wring, .offset = 4 * bw_lo, .size = 4 * (bw_hi - bw_lo) }; SDL_UploadToGPUBuffer(cp, &s, &r, false);
 		SDL_EndGPUCopyPass(cp);
+		pass_time_mark(cmd, PT_UPLOAD);
 	}
 	t_vbuf += us_now() - tc0;
 
@@ -4986,6 +5237,7 @@ static void batch_flush_body(const char *why) {
 			SDL_GPUDepthStencilTargetInfo dti = { .texture = batch.depth, .clear_depth = batch.clear_z, .clear_stencil = batch.clear_s,
 				.load_op = clear ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD, .stencil_load_op = clear ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD,
 				.store_op = SDL_GPU_STOREOP_STORE, .stencil_store_op = SDL_GPU_STOREOP_STORE };
+			pass_time_mark(cmd, PT_START);
 			SDL_GPURenderPass *rp = SDL_BeginGPURenderPass(cmd, &cti, 1, batch.depth ? &dti : 0);
 			if (pass_count_on()) pc_scene_pass(&pass_count, first ? 0 : pc_inside);
 			pc_inside = 0;
@@ -5021,13 +5273,18 @@ static void batch_flush_body(const char *why) {
 				last = b;
 			}
 			SDL_EndGPURenderPass(rp);
+			pass_time_mark(cmd, PT_SCENE);
 			pos = end;
 		}
 		if (e == batch.nev) break;
 		BatchEvent *ev = &batch.ev[e];
 		if (!pc_inside) pc_inside = ev->view ? "view pass" : "fragcolor copy";
-		if (ev->view) view_pass(cmd, ev->dst, ev->src, ev->from_depth, &ev->u);
-		else if (fetch_blit()) {   /* the same copy as a blit (fetch_blit: Vulkan) */
+		if (ev->view) {
+			view_pass(cmd, ev->dst, ev->src, ev->from_depth, &ev->u);
+			continue;
+		}
+		pass_time_mark(cmd, PT_START);
+		if (fetch_blit()) {   /* the same copy as a blit (fetch_blit: Vulkan) */
 			SDL_GPUBlitInfo bl = { .source = { .texture = ev->src, .x = ev->x, .y = ev->y, .w = ev->w, .h = ev->h }, .destination = { .texture = ev->dst, .x = ev->x, .y = ev->y, .w = ev->w, .h = ev->h }, .load_op = SDL_GPU_LOADOP_LOAD, .filter = SDL_GPU_FILTER_NEAREST };
 			SDL_BlitGPUTexture(cmd, &bl);
 		} else {   /* the framebuffer copy the next draw's FRAGCOLOR reads: the colour target as every earlier draw left it */
@@ -5036,6 +5293,7 @@ static void batch_flush_body(const char *why) {
 			SDL_CopyGPUTextureToTexture(fcp, &fsrc, &fdst, ev->w, ev->h, 1, false);
 			SDL_EndGPUCopyPass(fcp);
 		}
+		pass_time_mark(cmd, PT_FRAGCOLOR);
 	}
 	if (batch.mv && batch.depth) {   /* the motion pass (mv_on): this batch's motion draws again, into the scene's motion target, against its finished depth */
 		int k = 0; for (int i = 0; i < batch.n; i++) k += batch.d[i].mv;
@@ -5043,6 +5301,7 @@ static void batch_flush_body(const char *why) {
 			SDL_GPUColorTargetInfo mti = { .texture = batch.mv, .load_op = batch.mv_clear ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD, .store_op = SDL_GPU_STOREOP_STORE };
 			SDL_GPUDepthStencilTargetInfo mdt = { .texture = batch.depth, .load_op = SDL_GPU_LOADOP_LOAD, .stencil_load_op = SDL_GPU_LOADOP_LOAD,
 				.store_op = SDL_GPU_STOREOP_STORE, .stencil_store_op = SDL_GPU_STOREOP_STORE };
+			pass_time_mark(cmd, PT_START);
 			SDL_GPURenderPass *rp = SDL_BeginGPURenderPass(cmd, &mti, 1, &mdt);
 			if (pass_count_on()) pc_other_pass(&pass_count);
 			batch.mv_clear = 0;
@@ -5066,8 +5325,10 @@ static void batch_flush_body(const char *why) {
 				last = b; n_mv_draws++;
 			}
 			SDL_EndGPURenderPass(rp);
+			pass_time_mark(cmd, PT_MOTION);
 		}
 	}
+	if (timed) timed->record_us += plat_now_us() - recording;
 	t_pass += us_now() - tp0;
 	{ uint64_t ts0 = us_now(); SDL_GPUFence *f = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd); t_submit += us_now() - ts0; ring_fence_add(f, vlo / 4, vhi / 4, ilo == ~0u ? 0 : ilo / 4, ilo == ~0u ? 0 : ihi / 4, bwr_lo == ~0u ? 0 : bwr_lo, bwr_hi); }
 	bw_lo = bwr_lo = ~0u; bw_hi = bwr_hi = 0;
@@ -5726,9 +5987,9 @@ static void recipe_try(int i) {   /* built once its programs are registered (a f
 	usse_spirv_key(prog, fl, sa, &r->kind, &r->cube_mask, &r->snap_mask);   /* (get_shader's key) */
 	const uint32_t layout_hash = r->has_vf ? hash32(&r->vf, sizeof r->vf) | 1 : 0;   /* (vf_plan's) */
 	const int pcf_unit = r->is_frag ? shadow_unit(b->addr, r->hash) : -1, pcf = pcf_unit >= 0 && shadow_filter_want() ? 16 : 0;
-	ShaderEntry *e = shader_find(r->hash, r->hash2, r->kind, r->cube_mask, r->snap_mask, layout_hash, pcf, r->points, r->fzero);
+	ShaderEntry *e = shader_find(r->hash, r->hash2, r->kind, r->cube_mask, r->snap_mask, layout_hash, pcf, r->points, r->fzero, 0);
 	if (e) rc.have++;
-	else if ((e = shader_new(b->addr, prog, r->hash, r->hash2, vl, fl, sa, r->kind, r->cube_mask, r->snap_mask, r->has_vf ? &r->vf : 0, layout_hash, pcf_unit, pcf, r->points, r->fzero, 1))) rc.built_sh++;
+	else if ((e = shader_new(b->addr, prog, r->hash, r->hash2, vl, fl, sa, r->kind, r->cube_mask, r->snap_mask, r->has_vf ? &r->vf : 0, layout_hash, pcf_unit, pcf, r->points, r->fzero, 1, 0))) rc.built_sh++;
 	if (!e || (!shader_pending(e) && !e->ok)) { r->state = 2; rc.skipped++; return; }
 	if (!e->rid) e->rid = r->id;
 	r->e = e; r->state = 1;
@@ -5963,8 +6224,8 @@ static void predict_registered(uint32_t addr, uint32_t h) {
 	for (int k = 0; k < 3; k++) {
 		int kind = k; uint32_t c = cube; usse_spirv_key(prog, fl, sa, &kind, &c, 0);
 		if (kind != k) break;
-		if (shader_find(hash, 0, kind, c, 0, 0, pcf, 0, 0)) { rc.have++; continue; }
-		if (shader_new(addr, prog, hash, 0, 0, fl, sa, kind, c, 0, 0, 0, pcf_unit, pcf, 0, 0, 1)) rc.built_pred++;
+		if (shader_find(hash, 0, kind, c, 0, 0, pcf, 0, 0, 0)) { rc.have++; continue; }
+		if (shader_new(addr, prog, hash, 0, 0, fl, sa, kind, c, 0, 0, 0, pcf_unit, pcf, 0, 0, 1, 0)) rc.built_pred++;
 		if (recipes_verify()) fprintf(stderr, "    gpu: shader recipes: frame %llu: predicted at registration: fragment shader %#x (%08x) kind %d cube %x pcf %d\n", (unsigned long long)gpu_frame_no, addr, hash, kind, c, pcf);
 	}
 }
@@ -6257,8 +6518,8 @@ void gfx_gpu_draw(const GfxDraw *d) {
 		}
 	}
 	VfPlan plan; vf_plan(d, vl, usse_program_pa_words(vp), &plan);   /* the vertex data path (above) picks the vertex shader variant */
-	ShaderEntry *vs = get_shader(d->vprog, vp, 0, vl, 0, vsa_for_smp, -1, vcube_mask, 0, plan.gpu ? &plan.vf : 0, plan.hash);
-	if (plan.gpu && (!vs || (!shader_pending(vs) && !vs->ok))) { plan.gpu = 0; vs = get_shader(d->vprog, vp, 0, vl, 0, vsa_for_smp, -1, vcube_mask, 0, 0, 0); }   /* (a layout the fetch prologue refused: the packer's variant, as before) */
+	ShaderEntry *vs = get_shader(d->vprog, vp, 0, vl, 0, vsa_for_smp, -1, vcube_mask, 0, plan.gpu ? &plan.vf : 0, plan.hash, 0);
+	if (plan.gpu && (!vs || (!shader_pending(vs) && !vs->ok))) { plan.gpu = 0; vs = get_shader(d->vprog, vp, 0, vl, 0, vsa_for_smp, -1, vcube_mask, 0, 0, 0, 0); }   /* (a layout the fetch prologue refused: the packer's variant, as before) */
 	/* fetch mode 1 (no framebuffer read: Vulkan) and a FRAGCOLOR program whose use of the colour it reads is a
 	 * blend the blend unit can do (usse_fragment_fb_blend -- Uncharted's deferred lights add into the HDR target,
 	 * its particles alpha-blend into it in the shader): that variant and blend, instead of a copy of the whole
@@ -6285,7 +6546,8 @@ void gfx_gpu_draw(const GfxDraw *d) {
 		for (int i = 0; i < ntold; i++) if (told[i] == h) seen = 1;
 		if (!seen && ntold < 64) { told[ntold++] = h; fprintf(stderr, "    gpu: fragment %#x reads the framebuffer and %s blending, no copy\n", d->fprog, what[g_fzero_draw]); }
 	}
-	ShaderEntry *fs = get_shader(d->fprog, fp, vp, vl, fl, sa_for_smp, scene_entry->kind, cube_mask, snap_mask, 0, 0);
+	const uint32_t srgb_omit = fragment_srgb_omit(d->tex);
+	ShaderEntry *fs = get_shader(d->fprog, fp, vp, vl, fl, sa_for_smp, scene_entry->kind, cube_mask, snap_mask, 0, 0, srgb_omit);
 	{	/* RECOMP_GXM_PATCHER_LOG=1: each fragment program's first draw, against when the game's shader patcher made it (hooks.c gxm_fp_create) */
 		static int on = -1; if (on < 0) on = getenv("RECOMP_GXM_PATCHER_LOG") != 0;
 		if (on) { static uint32_t seen[4096]; static int ns; int k = 0; for (; k < ns && seen[k] != d->fprog; k++) {}
@@ -6686,7 +6948,7 @@ void gfx_gpu_draw(const GfxDraw *d) {
 		if (plan.gpu) { b->vu.vfetch[0] = lo; b->vu.vfetch[1] = (uint32_t)plan.nst;   /* (point sprites never fetch on the GPU: vf_plan) */ for (int m = 0; m < plan.nst; m++) { b->vu.stream[plan.st[m].s][0] = vf_stream_w[plan.st[m].s]; b->vu.stream[plan.st[m].s][1] = d->stride[plan.st[m].s]; } }
 	}
 	if (b->mv) {   /* the motion pass's vertex shader (the program's motion variant) and the draw's SA of the previous frame */
-		g_motion_draw = 1; ShaderEntry *mvs = g_points_draw ? 0 : get_shader(d->vprog, vp, 0, vl, 0, vsa_for_smp, -1, vcube_mask, 0, plan.gpu ? &plan.vf : 0, plan.hash); g_motion_draw = 0;
+		g_motion_draw = 1; ShaderEntry *mvs = g_points_draw ? 0 : get_shader(d->vprog, vp, 0, vl, 0, vsa_for_smp, -1, vcube_mask, 0, plan.gpu ? &plan.vf : 0, plan.hash, 0); g_motion_draw = 0;
 		if (mvs) {
 			pipe->mv_vse = mvs; b->pvu = b->vu;
 			if (mv_psa) memcpy(b->pvu.sa, mv_psa, sizeof b->pvu.sa);
@@ -6705,7 +6967,7 @@ void gfx_gpu_draw(const GfxDraw *d) {
 		GfxDraw d2 = *d; d2.blend.present = 1; d2.blend.mask = 1; d2.blend.color_func = d2.blend.alpha_func = 0;
 		if (d2.depth_write) { d2.depth_write = 0; d2.depth_func = 2; }
 		g_fzero_draw = USSE_FB_ADD;
-		ShaderEntry *fs2 = get_shader(d->fprog, fp, vp, vl, fl, sa_for_smp, scene_entry->kind, cube_mask, snap_mask, 0, 0);
+		ShaderEntry *fs2 = get_shader(d->fprog, fp, vp, vl, fl, sa_for_smp, scene_entry->kind, cube_mask, snap_mask, 0, 0, srgb_omit);
 		g_fzero_draw = 0;
 		if (fs2 && (shader_pending(fs2) || fs2->ok)) {
 			if (shader_pending(fs2) && !gpu_overlap()) build_wait(&fs2->pending);
@@ -6957,6 +7219,7 @@ void gfx_gpu_present(uint32_t base, uint32_t width, uint32_t height, uint32_t pi
 	/* Completion adds the display thread's pre-wait to the total and clears it. */
 	const uint64_t readback_prewait_us = prewait_us;
 	if (gpu()) { batch_flush("present"); readbacks_complete_at_present(); vis_complete(0); }   /* normally empty: the scene's end flushed; the CPU reads its readbacks from the next frame on */
+	pass_time_present();
 	if (gpu() && fence_stats_on()) fence_stats_present();
 	if (pass_count_on()) { char line[1024]; if (pc_frame(&pass_count, 60, line, sizeof line)) fprintf(stderr, "    %s\n", line); }
 	if (stats) {
@@ -6979,10 +7242,12 @@ void gfx_gpu_present(uint32_t base, uint32_t width, uint32_t height, uint32_t pi
 		fprintf(stderr, "    gpu batch: %u draws in %u scene command buffers, %u render passes (%u FRAGCOLOR copies, %u narrowed, %u additive, and %u view passes: %u hoisted to the head, %u in draw order, %u in their own command buffer), %u LDST windows placed, %u reused, flushed at", n_batch_draws, n_batch_cmd, n_batch_pass, n_batch_fetch, n_fetch_narrowed, n_batch_additive, n_batch_views, n_views_hoisted, n_views_inorder, n_views_alone, n_ldst_new, n_ldst_reused);
 		for (int i = 0; i < n_flush_why; i++) fprintf(stderr, "%s %s %u", i ? "," : "", flush_why[i].why, flush_why[i].n);
 		fprintf(stderr, "\n");
+		if (n_fetch_grouped) fprintf(stderr, "    gpu group fetch: %u scene pass breaks merged\n", n_fetch_grouped);
 		n_batch_additive = n_ldst_new = n_ldst_reused = 0;
 		n_batch_draws = n_batch_cmd = n_batch_pass = n_batch_fetch = n_fetch_narrowed = n_batch_views = n_views_hoisted = n_views_inorder = n_views_alone = 0; n_flush_why = 0; t_flush = 0;
 		__atomic_store_n(&n_gpu_draws, 0, __ATOMIC_RELAXED); __atomic_store_n(&n_fallback, 0, __ATOMIC_RELAXED); n_fallback_why = 0; n_shader_builds = n_vring_wraps = 0; n_tex_uploads = n_tex_bc = 0; t_total = t_vfetch = t_texhash = t_texup = t_tsync = t_view = t_submit = t_shader = t_pipe = t_bind = t_setup = t_vbuf = t_pass = t_map = t_acq = t_scene_sync = 0;
 	}
+	n_fetch_grouped = 0;
 	gpu_frame_no++;   /* textures are re-checked against guest memory from here on */
 	tex_frame_clock[0] = tex_frame_clock[1]; tex_frame_clock[1] = tex_clock;
 	if (gpu()) recipes_step();

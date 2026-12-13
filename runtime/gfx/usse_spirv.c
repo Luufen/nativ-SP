@@ -76,7 +76,16 @@ static void buf_reserve(Buf *b, uint32_t more) {
 }
 static void buf_push(Buf *b, uint32_t v) { buf_reserve(b, 1); b->w[b->n++] = v; }
 /* one instruction: opcode, then `n` operand words (NOT including the opcode/word-count word) */
+/* Shader translator diagnostic: which emit helper each function-body instruction came from (the innermost tagged helper
+ * wins; control-flow opcodes count as SRC_FLOW wherever they are emitted). Read with usse_spirv_src_counts after a
+ * translation; RECOMP_SHADER_SIZE_LOG prints them as src_* fields. Counts only. */
+enum { SRC_OP, SRC_F2H, SRC_H2F, SRC_CONV, SRC_REGR, SRC_REGW, SRC_SRGB, SRC_SAMPLE, SRC_PROLOG, SRC_EPILOG, SRC_FLOW, SRC_N };
+static int src_tag; static unsigned src_cnt[SRC_N]; static const void *src_buf;
+static void src_restore(int *prev) { src_tag = *prev; }
+#define SRC(t) int _src_prev __attribute__((cleanup(src_restore))) = src_tag; src_tag = (t)
+void usse_spirv_src_counts(unsigned out[USSE_SPIRV_NSRC]) { for (int i = 0; i < SRC_N; i++) out[i] = src_cnt[i]; }
 static void ins(Buf *b, int op, int n, const uint32_t *args) {
+	if ((const void *)b == src_buf) src_cnt[(op >= 245 && op <= 251) ? SRC_FLOW : src_tag]++;
 	buf_reserve(b, (uint32_t)n + 1);
 	b->w[b->n++] = (uint32_t)(((n + 1) << 16) | op);
 	for (int i = 0; i < n; i++) b->w[b->n++] = args[i];
@@ -192,6 +201,7 @@ typedef struct {
 	uint32_t smp_sampler[16];                          /* UniformConstant sampled-image vars actually used, 0 if unused */
 	uint32_t t_simg, t_simg_cube;                        /* their OpTypeSampledImage (2D, and a 6-layer 2D array for cube units), to OpLoad through */
 	int smp_units[16], nsmp;
+	uint32_t srgb_possible;
 	uint32_t cube_mask;                                  /* units that are cube maps (see usse_spirv.h) */
 	uint32_t snap_mask;                                  /* units read at their 1x pixel centres (see usse_spirv.h, snap_fetch) */
 	int cap_query;                                       /* Capability ImageQuery declared (SMP's gather weights) */
@@ -219,6 +229,14 @@ typedef struct {
 	uint32_t var_vin, ptr_vin_u, vindex;   /* vertex: PA input SSBO, its element-pointer type, loaded (uint) gl_VertexIndex */
 	int motion, pos_only; uint32_t var_sa_prev, var_mv_cur, var_mv_prev;   /* usse_spirv_set_motion: the previous frame's SA block, the two positions'
 	                                                                        * outputs; pos_only: the epilogue writes only the position, to var_mv_prev */
+	/* RECOMP_GPU_TYPED: typed F16 lanes. cls: how each word of a bank slot was addressed during this
+	 * translation (reg_word_ptr; bit CLS_F16 = as F16 lanes of TEMP/PA/O, CLS_OTHER = any other way). typed: the words of a
+	 * split bank held as two Function float variables (one per F16 lane, lane_var) instead of one packed uint word --
+	 * chosen by usse_spirv_translate from a first translation's cls. typed_fault: a typed word was asked for as a word */
+	uint8_t cls[4][160], acc_cls, typed_on, typed_fault, typed_quant;
+	uint8_t typed[3][160];
+	int cur_op; int16_t other_at[4][160];   /* RECOMP_GPU_TYPED_LOG: the instruction (index, -1 prologue/epilogue) and its opcode << 8 that first addressed a word another way */
+	uint32_t lane_var[3][160][2], ptr_func_f;
 	int8_t inc[4][17];   /* RM_SLMSI state (SMLSI/SMBO, §2.12): entirely a function of their own
 	                       * immediate operands, not of any register value, so (with no branches in
 	                       * this pass's coverage -- BR is unsupported) it's fully resolved by
@@ -280,6 +298,7 @@ static int f16_mode(void) {
 	return m == 3 ? !f16_exact_default : m;
 }
 static uint32_t half_to_float_spv(Spv *s, uint32_t h_u32) {
+	SRC(SRC_H2F);
 	if (f16_mode()) {   /* GLSL.std.450 UnpackHalf2x16: the low half of the word, exact */
 		uint32_t v2 = result3(s, &s->func, SpvOpExtInst, t_vec(s, t_float(s), 2), s->glsl_ext, 62 /*UnpackHalf2x16*/, h_u32);
 		return composite_extract1(s, t_float(s), v2, 0);
@@ -341,6 +360,7 @@ static uint32_t compact_float_to_half_spv(Spv *s, uint32_t value) {
  * screen. Denormals, flush-to-zero, overflow-to-infinity and NaN's quiet bit are all handled now,
  * via OpSelect instead of real branches (this pass stays single-basic-block throughout). */
 static uint32_t float_to_half_spv(Spv *s, uint32_t f) {
+	SRC(SRC_F2H);
 	static int compact = -1;
 	if (compact < 0) {
 		const char *option = getenv("RECOMP_GPU_F16_COMPACT");
@@ -407,9 +427,13 @@ static uint32_t float_to_half_spv(Spv *s, uint32_t f) {
  * it replaces (declared on first use, emitted at the top of the entry block by finish_module). Proprietary mobile
  * compilers (Adreno, Mali) may keep a 160-word Private array in memory even when every index is constant; scalar
  * Function variables are what their register allocators promote. A runtime-indexed bank keeps its Private array. */
+enum { CLS_F16 = 1, CLS_OTHER = 2 };
 static uint32_t reg_word_ptr(Gen *g, int slot, uint32_t word) {
 	Spv *s = &g->s;
 	word %= slot == 3 ? 16u : 160u;
+	if (!g->acc_cls || g->acc_cls == CLS_OTHER) { if (!(g->cls[slot][word] & CLS_OTHER)) g->other_at[slot][word] = (int16_t)g->cur_op; }
+	g->cls[slot][word] |= g->acc_cls ? g->acc_cls : CLS_OTHER;
+	if (slot < 3 && g->typed_on && g->typed[slot][word]) g->typed_fault = 1;   /* (never: the first translation saw this access and left the word packed) */
 	if (!g->split[slot]) {
 		uint32_t arr = slot == 0 ? g->var_r : slot == 1 ? g->var_pa : slot == 2 ? g->var_o : g->var_i;
 		return access1(s, g->ptr_priv_u, arr, c_uint(s, word));
@@ -492,15 +516,69 @@ static RegPtr lane_ptr(Gen *g, const UOperand *o, int repeat_off, int ch, int *l
 	int base = o->bank == BK_FPI ? ((int)o->num + repeat_off) * 4 : (int)o->num + repeat_off;
 	*lane = ch % lpw;
 	if (o->bank == BK_IDXD1 || o->bank == BK_IDXD2) return idx_ptr(g, o, repeat_off + ch / lpw);   /* resolve_addr's indexed case: no FPI scaling (the base bank is never FPI) */
-	return bank_ptr(g, o->bank, base + ch / lpw);
+	uint8_t prev = g->acc_cls; g->acc_cls = o->type == TY_F16 && o->bank != BK_FPI ? CLS_F16 : CLS_OTHER;
+	RegPtr r = bank_ptr(g, o->bank, base + ch / lpw);
+	g->acc_cls = prev;
+	return r;
+}
+/* F16 lane `lane` of word `num` of `bank` when that word is typed (see Gen.typed): its float variable,
+ * zero-initialised like the word it replaces and declared on first use. 0 when the word is a packed word */
+static int typed_word_lane(Gen *g, int bank, int num, int lane, uint32_t *var) {
+	int slot = bank == BK_TEMP ? 0 : bank == BK_PA ? 1 : bank == BK_O ? 2 : -1;
+	if (!g->typed_on || slot < 0) return 0;
+	uint32_t word = (uint32_t)num % 160;
+	if (!g->typed[slot][word]) return 0;
+	Spv *s = &g->s; lane &= 1;
+	if (!g->lane_var[slot][word][lane]) {
+		uint32_t id = nid(s); INS(&s->fvars, SpvOpVariable, g->ptr_func_f, id, SpvStorageFunction, c_float(s, 0.0f));
+		g->lane_var[slot][word][lane] = id;
+	}
+	*var = g->lane_var[slot][word][lane];
+	return 1;
+}
+/* ... of operand `o`'s lane `ch` (lane_ptr's word and lane for an F16 operand) */
+static int typed_lane(Gen *g, const UOperand *o, int repeat_off, int ch, uint32_t *var) {
+	if (!g->typed_on || o->type != TY_F16) return 0;
+	return typed_word_lane(g, o->bank, (int)o->num + repeat_off + ch / 2, ch % 2, var);
+}
+/* what a typed lane keeps of a float written to it (Gen.typed_quant, RECOMP_GPU_TYPED):
+ * 1 usse.c's float_to_half for every half from the smallest normal one up: the float cut to a half's 11 significant bits
+ *   toward zero (the low 13 mantissa bits cleared), 2^16 and up to signed infinity (nine instructions against the masked
+ *   conversion's 24). Keep the original conversion's signed infinity on overflow,
+ *   including F16 writes to internal registers. Values below 2^-14 can retain
+ *   more bits than a denormal half
+ *   (no flush to zero below 2^-24), and a NaN whose payload lies in the cleared bits becomes infinity;
+ * 2 the GPU's own round-to-nearest half (PackHalf2x16 / UnpackHalf2x16);
+ * 3 the float as computed. */
+static uint32_t typed_round(Gen *g, uint32_t fval) {
+	Spv *s = &g->s;
+	if (g->typed_quant == 1) {
+		uint32_t bits = result1(s, &s->func, SpvOpBitcast, t_uint(s), fval);
+		uint32_t t = result1(s, &s->func, SpvOpBitcast, t_float(s), uop2(s, SpvOpBitwiseAnd, bits, c_uint(s, 0xffffe000u)));
+		uint32_t inf = result1(s, &s->func, SpvOpBitcast, t_float(s), uop2(s, SpvOpBitwiseOr, uop2(s, SpvOpBitwiseAnd, bits, c_uint(s, 0x80000000u)), c_uint(s, 0x7f800000u)));
+		return result3(s, &s->func, SpvOpSelect, t_float(s), result2(s, &s->func, SpvOpFOrdGreaterThanEqual, t_bool(s), glsl1(s, GLSLFAbs, fval), c_float(s, 65536.0f)), inf, t);
+	}
+	if (g->typed_quant == 2) {
+		uint32_t packed = result3(s, &s->func, SpvOpExtInst, t_uint(s), s->glsl_ext, 58 /*PackHalf2x16*/, result2(s, &s->func, SpvOpCompositeConstruct, t_vec(s, t_float(s), 2), fval, c_float(s, 0.0f)));
+		return composite_extract1(s, t_float(s), result3(s, &s->func, SpvOpExtInst, t_vec(s, t_float(s), 2), s->glsl_ext, 62 /*UnpackHalf2x16*/, packed), 0);
+	}
+	return fval;
+}
+/* a float an F16 operand's component can be read as directly (read_comp_f) where the interpreter moves the raw half: a
+ * register or ROM lane, unmodified -- a swizzle constant, an immediate or a raw negate is not the same number as a half */
+static int f16_float_src(const UOperand *o, int comp) {
+	if (o->type != TY_F16 || o->swiz[comp & 3] >= 4 || o->negabs) return 0;
+	return o->bank == BK_TEMP || o->bank == BK_PA || o->bank == BK_O || o->bank == BK_SA || o->bank == BK_FPI || o->bank == BK_FPCONST || o->bank == BK_IDXD1 || o->bank == BK_IDXD2;
 }
 static uint32_t extract_lane_spv(Spv *s, uint32_t word, int type, int lane) {
+	SRC(SRC_REGR);
 	int bits = lane_bits(type);
 	if (bits == 32) return word;
 	int sgn = type == TY_S8 || type == TY_S16 || type == TY_C10;
 	return result3(s, &s->func, sgn ? SpvOpBitFieldSExtract : SpvOpBitFieldUExtract, t_uint(s), word, c_uint(s, (uint32_t)(lane * bits)), c_uint(s, (uint32_t)bits));
 }
 static uint32_t lane_to_float_spv(Spv *s, uint32_t raw, int type) {
+	SRC(SRC_CONV);
 	switch (type) {
 	case TY_F32: return result1(s, &s->func, SpvOpBitcast, t_float(s), raw);
 	case TY_F16: return half_to_float_spv(s, raw);
@@ -510,6 +588,7 @@ static uint32_t lane_to_float_spv(Spv *s, uint32_t raw, int type) {
 	}
 }
 static uint32_t lane_to_float_norm_spv(Spv *s, uint32_t raw, int type) {
+	SRC(SRC_CONV);
 	float div; int sgn;
 	switch (type) {
 	case TY_U8: div = 255.0f; sgn = 0; break;
@@ -529,6 +608,7 @@ static uint32_t fclamp(Spv *s, uint32_t f, float lo, float hi) {
 	uint32_t id = nid(s); INS(&s->func, SpvOpExtInst, t_float(s), id, s->glsl_ext, GLSLFClamp, f, c_float(s, lo), c_float(s, hi)); return id;
 }
 static uint32_t float_to_lane_spv(Spv *s, uint32_t v, int type) {
+	SRC(SRC_CONV);
 	switch (type) {
 	case TY_F32: return result1(s, &s->func, SpvOpBitcast, t_uint(s), v);
 	case TY_F16: return float_to_half_spv(s, v);
@@ -538,6 +618,7 @@ static uint32_t float_to_lane_spv(Spv *s, uint32_t v, int type) {
 	}
 }
 static uint32_t float_to_lane_norm_spv(Spv *s, uint32_t v, int type) {
+	SRC(SRC_CONV);
 	switch (type) {
 	case TY_U8: return f_to_u(s, glsl1(s, GLSLRoundEven, fop2(s, SpvOpFMul, fclamp(s, v, 0, 1), c_float(s, 255.0f))));
 	case TY_S8: return f_to_s(s, glsl1(s, GLSLRoundEven, fop2(s, SpvOpFMul, fclamp(s, v, -1, 1), c_float(s, 127.0f))));
@@ -559,7 +640,7 @@ static int fpi_widened(const UOperand *o) { return o->bank == BK_FPI && o->type 
 static RegPtr fpi_word(Gen *g, const UOperand *o, int repeat_off, int ch) { return bank_ptr(g, BK_FPI, ((int)o->num + repeat_off) * 4 + ch); }
 /* read one component (post-swizzle) as a raw lane, sign-extended for signed types -- read_i32 */
 static uint32_t read_raw_comp(Gen *g, const UOperand *o, int repeat_off, int comp, int *ok) {
-	Spv *s = &g->s;
+	Spv *s = &g->s; SRC(SRC_REGR);
 	int ch = o->swiz[comp & 3];
 	uint32_t v;
 	if (ch >= 4) v = c_uint(s, ch == 5 ? 1u : ch == 6 ? 2u : 0u);
@@ -576,10 +657,15 @@ static uint32_t read_raw_comp(Gen *g, const UOperand *o, int repeat_off, int com
 		if (!p.ok) { *ok = 0; return c_uint(s, 0); }
 		v = float_to_half_spv(s, result1(s, &s->func, SpvOpBitcast, t_float(s), load(s, t_uint(s), p.ptr)));
 	} else {
-		int lane; RegPtr p = lane_ptr(g, o, repeat_off, ch, &lane);
-		if (!p.ok) { *ok = 0; return c_uint(s, 0); }
-		v = extract_lane_spv(s, load(s, t_uint(s), p.ptr), o->type, lane);
+		int lane; uint32_t tv;
+		if (typed_lane(g, o, repeat_off, ch, &tv)) v = float_to_half_spv(s, load(s, t_float(s), tv));   /* a typed lane asked for as its bits */
+		else {
+			RegPtr p = lane_ptr(g, o, repeat_off, ch, &lane);
+			if (!p.ok) { *ok = 0; return c_uint(s, 0); }
+			v = extract_lane_spv(s, load(s, t_uint(s), p.ptr), o->type, lane);
+		}
 	}
+	src_tag = _src_prev;   /* (the modifiers are the operation's own) */
 	if (o->negabs & 2) {
 		uint32_t isneg = result2(s, &s->func, SpvOpSLessThan, t_bool(s), result1(s, &s->func, SpvOpBitcast, t_int(s), v), c_int(s, 0));
 		v = result3(s, &s->func, SpvOpSelect, t_uint(s), isneg, result1(s, &s->func, SpvOpSNegate, t_uint(s), v), v);
@@ -589,7 +675,7 @@ static uint32_t read_raw_comp(Gen *g, const UOperand *o, int repeat_off, int com
 }
 /* write a raw lane into the destination's word (insert_lane), `comp` the absolute lane index */
 static void write_raw_comp(Gen *g, const UOperand *o, int repeat_off, int comp, uint32_t raw, int *ok) {
-	Spv *s = &g->s;
+	Spv *s = &g->s; SRC(SRC_REGW);
 	if ((o->bank == BK_IDXD1 || o->bank == BK_IDXD2) && ((o->num >> 5) & 3) == 3) {   /* idx_ptr's SA is the read-only uniform block here */
 		if (!g->why[0]) snprintf(g->why, sizeof g->why, "indexed write into SA"); *ok = 0; return;
 	}
@@ -599,6 +685,7 @@ static void write_raw_comp(Gen *g, const UOperand *o, int repeat_off, int comp, 
 		store(s, p.ptr, result1(s, &s->func, SpvOpBitcast, t_uint(s), half_to_float_spv(s, raw)));
 		return;
 	}
+	{ uint32_t tv; if (typed_lane(g, o, repeat_off, comp, &tv)) { store(s, tv, half_to_float_spv(s, raw)); return; } }   /* a typed lane given bits */
 	int lane; RegPtr p = lane_ptr(g, o, repeat_off, comp, &lane);
 	if (!p.ok) { *ok = 0; return; }
 	int bits = lane_bits(o->type);
@@ -609,7 +696,7 @@ static void write_raw_comp(Gen *g, const UOperand *o, int repeat_off, int comp, 
 /* read one component (post-swizzle), as a float -- read_f32: constants by channel, FPCONST by its
  * own F16/F32 word rule, register lanes of any type through lane_to_float, then negate/abs */
 static uint32_t read_comp_f(Gen *g, const UOperand *o, int repeat_off, int comp, int *supported) {
-	Spv *s = &g->s;
+	Spv *s = &g->s; SRC(SRC_REGR);
 	int ch = o->swiz[comp & 3];
 	uint32_t v;
 	if (ch >= 4) v = c_float(s, ch == 4 ? 0.0f : ch == 5 ? 1.0f : ch == 6 ? 2.0f : 0.5f);
@@ -628,16 +715,36 @@ static uint32_t read_comp_f(Gen *g, const UOperand *o, int repeat_off, int comp,
 		if (!p.ok) { *supported = 0; return c_float(s, 0); }
 		v = result1(s, &s->func, SpvOpBitcast, t_float(s), load(s, t_uint(s), p.ptr));
 	} else {
-		int lane; RegPtr p = lane_ptr(g, o, repeat_off, ch, &lane);
-		if (!p.ok) { *supported = 0; return c_float(s, 0); }
-		v = lane_to_float_spv(s, extract_lane_spv(s, load(s, t_uint(s), p.ptr), o->type, lane), o->type);
+		int lane; uint32_t tv;
+		if (typed_lane(g, o, repeat_off, ch, &tv)) v = load(s, t_float(s), tv);
+		else {
+			RegPtr p = lane_ptr(g, o, repeat_off, ch, &lane);
+			if (!p.ok) { *supported = 0; return c_float(s, 0); }
+			v = lane_to_float_spv(s, extract_lane_spv(s, load(s, t_uint(s), p.ptr), o->type, lane), o->type);
+		}
 	}
+	src_tag = _src_prev;
 	if (o->negabs & 2) v = glsl1(s, GLSLFAbs, v);
 	if (o->negabs & 1) v = result1(s, &s->func, SpvOpFNegate, t_float(s), v);
 	return v;
 }
 /* write one float component in the destination's type -- write_f32 */
 static void write_comp_f(Gen *g, const UOperand *o, int repeat_off, int comp, uint32_t fval, int *supported) {
+	uint32_t tv;
+	if (typed_lane(g, o, repeat_off, comp, &tv)) {   /* the float, cut as typed_round says */
+		Spv *s = &g->s; SRC(SRC_REGW);
+		fval = typed_round(g, fval);
+		store(s, tv, fval);
+		return;
+	}
+	if (g->typed_on && fpi_widened(o)) {   /* an internal register's F16 write is the half widened to F32: here the float itself, as a typed lane's */
+		Spv *s = &g->s; SRC(SRC_REGW);
+		RegPtr p = fpi_word(g, o, repeat_off, comp);
+		if (!p.ok) { *supported = 0; return; }
+		fval = typed_round(g, fval);
+		store(s, p.ptr, result1(s, &s->func, SpvOpBitcast, t_uint(s), fval));
+		return;
+	}
 	write_raw_comp(g, o, repeat_off, comp, float_to_lane_spv(&g->s, fval, o->type), supported);
 }
 /* a destination written as packed F16 (two lanes/word): SMP overrides its dst.type to F16 by hand
@@ -880,7 +987,11 @@ static void emit_vtstmsk(Gen *g, const UOp *op, int *ok) {
 	case TY_U8: on = 0xFFu; break; case TY_U16: on = 0xFFFFu; break; case TY_U32: on = 0xFFFFFFFFu; break;
 	case TY_S8: on = 0x7Fu; break; case TY_S16: on = 0x7FFFu; break; default: on = 0x7FFFFFFFu; break;
 	}
-	for (int c = 0; c < n; c++) write_raw_comp(g, &op->dst, 0, c, result3(s, &s->func, SpvOpSelect, t_uint(s), takes[c], c_uint(s, on), c_uint(s, 0)), ok);
+	for (int c = 0; c < n; c++) {
+		uint32_t tv;
+		if (type == TY_F16 && typed_lane(g, &op->dst, 0, c, &tv)) write_comp_f(g, &op->dst, 0, c, result3(s, &s->func, SpvOpSelect, t_float(s), takes[c], c_float(s, 1.0f), c_float(s, 0.0f)), ok);   /* (0x3C00 is 1.0) */
+		else write_raw_comp(g, &op->dst, 0, c, result3(s, &s->func, SpvOpSelect, t_uint(s), takes[c], c_uint(s, on), c_uint(s, 0)), ok);
+	}
 }
 /* VBW: bitwise op on one 32-bit (or, sub3, 16-bit) lane; the s2 rotate/invert is folded at
  * translate time when s2 is an immediate -- usse.c's exec_vbw */
@@ -930,6 +1041,16 @@ static uint32_t test_lane_spv(Spv *s, uint32_t raw, int type, int cmpsel) {
 		isneg = (type == TY_U8 || type == TY_U16 || type == TY_U32) ? result2(s, &s->func, SpvOpULessThan, t_bool(s), raw, c_uint(s, 0))   /* never */
 		        : result2(s, &s->func, SpvOpSLessThan, t_bool(s), result1(s, &s->func, SpvOpBitcast, t_int(s), raw), c_int(s, 0));
 	}
+	switch (cmpsel & 3) {
+	case 0: return iszero;
+	case 1: return result1(s, &s->func, SpvOpLogicalNot, t_bool(s), iszero);
+	case 2: return isneg;
+	default: return result2(s, &s->func, SpvOpLogicalOr, t_bool(s), isneg, iszero);
+	}
+}
+/* test_lane_spv for a float already in hand (an F16 lane's value) */
+static uint32_t test_float_spv(Spv *s, uint32_t f, int cmpsel) {
+	uint32_t iszero = result2(s, &s->func, SpvOpFOrdEqual, t_bool(s), f, c_float(s, 0)), isneg = result2(s, &s->func, SpvOpFOrdLessThan, t_bool(s), f, c_float(s, 0));
 	switch (cmpsel & 3) {
 	case 0: return iszero;
 	case 1: return result1(s, &s->func, SpvOpLogicalNot, t_bool(s), iszero);
@@ -1018,9 +1139,20 @@ static void emit_vmov(Gen *g, const UOp *op, int *ok) {
 	for (int r = 0; r < op->reps; r++) {
 		int off0 = slot_off(g, op->repmode, op->s0.bank, r, mult, 0, ok), off1 = slot_off(g, op->repmode, op->s1.bank, r, mult, 1, ok);
 		int off2 = slot_off(g, op->repmode, op->s2.bank, r, mult, 2, ok), offd = slot_off(g, op->repmode, op->dst.bank, r, mult, 3, ok);
-		uint32_t res[4] = {0, 0, 0, 0};
+		uint32_t res[4] = {0, 0, 0, 0}; int isf[4] = {0, 0, 0, 0};
 		for (int c = 0; c < 4; c++) if (op->mask & (1 << c)) {
-			uint32_t raw;
+			uint32_t raw, tv;
+			/* an F16 move into a typed lane moves the float (a half through float and back is the same half) */
+			if (typed_lane(g, &op->dst, offd, c, &tv) && f16_float_src(&op->s1, c) &&
+			    (op->sub == 0 || (f16_float_src(&op->s2, c) && (op->sub == 2 || f16_float_src(&op->s0, c))))) {
+				if (op->sub == 0) res[c] = read_comp_f(g, &op->s1, off1, c, ok);
+				else {
+					uint32_t cond = op->sub == 2 ? test_lane_spv(s, read_raw_comp(g, &op->s0, off0, c, ok), TY_U8, op->sub2) : test_float_spv(s, read_comp_f(g, &op->s0, off0, c, ok), op->sub2);
+					res[c] = result3(s, &s->func, SpvOpSelect, t_float(s), cond, read_comp_f(g, &op->s1, off1, c, ok), read_comp_f(g, &op->s2, off2, c, ok));
+				}
+				if (!*ok) return;
+				isf[c] = 1; continue;
+			}
 			if (op->sub == 0) raw = read_raw_comp(g, &op->s1, off1, c, ok);
 			else {
 				uint32_t cond = test_lane_spv(s, read_raw_comp(g, &op->s0, off0, c, ok), op->sub == 2 ? TY_U8 : op->s1.type, op->sub2);
@@ -1029,7 +1161,7 @@ static void emit_vmov(Gen *g, const UOp *op, int *ok) {
 			if (!*ok) return;
 			res[c] = raw;
 		}
-		for (int c = 0; c < 4; c++) if (op->mask & (1 << c)) write_raw_comp(g, &op->dst, offd, c, res[c], ok);
+		for (int c = 0; c < 4; c++) if (op->mask & (1 << c)) { if (isf[c]) write_comp_f(g, &op->dst, offd, c, res[c], ok); else write_raw_comp(g, &op->dst, offd, c, res[c], ok); }
 	}
 }
 /* VPCK: a type-converting pack, as usse.c's exec_vpck: s1[x,y]/s2[z,w] by swizzle (F32 sources;
@@ -1051,14 +1183,14 @@ static void emit_vpck(Gen *g, const UOp *op, int *ok) {
 		           (op->s1.bank == op->s2.bank && op->s1.num == op->s2.num && off1 == off2 &&
 		            op->s1.swiz[0] == 0 && op->s1.swiz[1] == 1 && op->s1.swiz[2] == 2 && op->s1.swiz[3] == 3 &&
 		            (op->mask == 1 || op->mask == 3 || op->mask == 7 || op->mask == 15)));
-		uint32_t res[4] = {0, 0, 0, 0};
+		uint32_t res[4] = {0, 0, 0, 0}; int isf[4] = {0, 0, 0, 0};
 		for (int c = 0; c < 4; c++) if (op->mask & (1 << c)) {
 			int sel = op->s1.swiz[c] & 3;
 			const UOperand *src = (!src_f32 || wide || sel < 2) ? &op->s1 : &op->s2;
 			int lpw = lpw_of(src->type), idx = src == &op->s1 ? sel : sel - 2;
 			int base = (int)src->num + (src == &op->s1 ? off1 : off2);   /* usse.c's vpck_src_word: by word, an internal register by register (i<k> = words 4k..) */
 			if (src->bank == BK_FPI) base *= 4;
-			uint32_t word, out, rawv = 0;
+			uint32_t word = 0, out = 0, rawv = 0, fsrc = 0, tv;   /* fsrc: the source lane's float, from a typed F16 lane */
 			int widened = fpi_widened(&op->s1);   /* usse.c: an F16 internal-register source is the F32 word sel of src1 (vpck_src_word's word numbering), as a half */
 			if (widened) { src = &op->s1; lpw = 1; idx = sel; base = ((int)op->s1.num + off1) * 4; }   /* (widened: always an internal register) */
 			/* an INDEXED1/2 source resolves through the index register (usse.c's vpck_src_word: Unit 13's
@@ -1073,21 +1205,28 @@ static void emit_vpck(Gen *g, const UOp *op, int *ok) {
 				RegPtr p = idx_ptr(g, src, (src == &op->s1 ? off1 : off2) + idx / lpw);
 				if (!p.ok) { *ok = 0; return; }
 				word = load(s, t_uint(s), p.ptr);
-			} else {
+			} else if (!widened && src->type == TY_F16 && typed_word_lane(g, src->bank, base + idx / lpw, idx % lpw, &tv)) fsrc = load(s, t_float(s), tv);
+			else {
+				uint8_t prev = g->acc_cls; g->acc_cls = !widened && src->type == TY_F16 && src->bank != BK_FPI ? CLS_F16 : CLS_OTHER;   /* (an F16 source addresses its word as lanes, like lane_ptr) */
 				RegPtr p = bank_ptr(g, src->bank, base + idx / lpw);
+				g->acc_cls = prev;
 				if (!p.ok) { *ok = 0; return; }
 				word = load(s, t_uint(s), p.ptr);
 			}
-			rawv = widened ? float_to_half_spv(s, result1(s, &s->func, SpvOpBitcast, t_float(s), word)) : extract_lane_spv(s, word, src->type, idx % lpw);
-			if (op->sub) out = float_to_lane_norm_spv(s, lane_to_float_norm_spv(s, rawv, op->s1.type), op->dst.type);
+			if (!fsrc) rawv = widened ? float_to_half_spv(s, result1(s, &s->func, SpvOpBitcast, t_float(s), word)) : extract_lane_spv(s, word, src->type, idx % lpw);
+			int fdst = typed_lane(g, &op->dst, offd, c, &tv);   /* a typed F16 destination lane takes the float itself */
+			if (op->sub) {
+				uint32_t f = fsrc ? fsrc : lane_to_float_norm_spv(s, rawv, op->s1.type);
+				if (fdst) { out = f; isf[c] = 1; } else out = float_to_lane_norm_spv(s, f, op->dst.type);
+			}
 			else if (!src_float && !dst_float) out = rawv;
 			else {
-				uint32_t fv = lane_to_float_spv(s, rawv, op->s1.type);
-				out = dst_float ? float_to_lane_spv(s, fv, op->dst.type) : f_to_s(s, fv);
+				uint32_t fv = fsrc ? fsrc : lane_to_float_spv(s, rawv, op->s1.type);
+				if (fdst) { out = fv; isf[c] = 1; } else out = dst_float ? float_to_lane_spv(s, fv, op->dst.type) : f_to_s(s, fv);
 			}
 			res[c] = out;
 		}
-		for (int c = 0; c < 4; c++) if (op->mask & (1 << c)) write_raw_comp(g, &op->dst, offd, c, res[c], ok);
+		for (int c = 0; c < 4; c++) if (op->mask & (1 << c)) { if (isf[c]) write_comp_f(g, &op->dst, offd, c, res[c], ok); else write_raw_comp(g, &op->dst, offd, c, res[c], ok); }
 	}
 }
 /* ---- the integer multiply-adds, as usse.c's exec_i8mad/i16mad/i32mad/i32mad2: raw 32-bit operand
@@ -1433,7 +1572,7 @@ static uint32_t sample_smp_dynamic(Gen *g, const UOp *op, uint32_t u, uint32_t v
 	return result;
 }
 static void emit_smp(Gen *g, const UOp *op, const uint32_t sa_tex_unit[256], int *ok) {
-	Spv *s = &g->s;
+	SRC(SRC_SAMPLE); Spv *s = &g->s;
 	int dynamic = dynamic_smp_unit(op), unit = resolve_smp_unit(op, sa_tex_unit), slot = unit < 0 ? -1 : sampler_slot(g, unit);
 	if (dynamic) {
 		uint32_t u = read_comp_f(g, &op->s0, 0, 0, ok), v = read_comp_f(g, &op->s0, 0, 1, ok);
@@ -1656,12 +1795,19 @@ static uint32_t srgb_mask_comp(Gen *g, int comp) {
  * is NOT decoded (the interpreter's usse_texfn_raw reads the bytes, no tex_gamma), but a non-gamma texture over an sRGB
  * target is still re-encoded (the GPU decoded the target's stored sRGB bytes). Open: a gamma texture over an sRGB target
  * would need an encode no mask word names (the GPU's linear value goes out). */
+static uint32_t srgb_possible = UINT32_MAX;
+void usse_spirv_set_srgb_possible(uint32_t mask) { srgb_possible = mask; }
+
 static uint32_t srgb_fixup_mode(Gen *g, int unit, uint32_t texel, int decode);
 static uint32_t srgb_fixup(Gen *g, int unit, uint32_t texel) { return srgb_fixup_mode(g, unit, texel, 1); }
 static uint32_t srgb_fixup_mode(Gen *g, int unit, uint32_t texel, int decode) {
-	Spv *s = &g->s; uint32_t tf = t_float(s), tb = t_bool(s), tu = t_uint(s), bit = c_uint(s, 1u << (unit & 15));
+	const uint32_t unit_bit = 1u << (unit & 15);
+	decode = decode && (g->srgb_possible & unit_bit);
+	const int encode = (g->srgb_possible & (unit_bit << 16)) != 0;
+	if (!decode && !encode) return texel;
+	SRC(SRC_SRGB); Spv *s = &g->s; uint32_t tf = t_float(s), tb = t_bool(s), tu = t_uint(s), bit = c_uint(s, unit_bit);
 	uint32_t dec = decode ? result2(s, &s->func, SpvOpINotEqual, tb, result2(s, &s->func, SpvOpBitwiseAnd, tu, srgb_mask_comp(g, 0), bit), c_uint(s, 0)) : 0;
-	uint32_t enc = result2(s, &s->func, SpvOpINotEqual, tb, result2(s, &s->func, SpvOpBitwiseAnd, tu, srgb_mask_comp(g, 1), bit), c_uint(s, 0));
+	uint32_t enc = encode ? result2(s, &s->func, SpvOpINotEqual, tb, result2(s, &s->func, SpvOpBitwiseAnd, tu, srgb_mask_comp(g, 1), bit), c_uint(s, 0)) : 0;
 	uint32_t ch[4];
 	for (int c = 0; c < 4; c++) ch[c] = composite_extract1(s, tf, texel, (uint32_t)c);
 	for (int c = 0; c < 3; c++) {
@@ -1669,10 +1815,10 @@ static uint32_t srgb_fixup_mode(Gen *g, int unit, uint32_t texel, int decode) {
 		uint32_t lin = !decode ? 0 : result3(s, &s->func, SpvOpSelect, tf, result2(s, &s->func, SpvOpFOrdLessThanEqual, tb, x, c_float(s, 0.04045f)),
 		                       fop2(s, SpvOpFDiv, x, c_float(s, 12.92f)),
 		                       glsl2(s, GLSLPow, fop2(s, SpvOpFDiv, fop2(s, SpvOpFAdd, x, c_float(s, 0.055f)), c_float(s, 1.055f)), c_float(s, 2.4f)));
-		uint32_t srgb = result3(s, &s->func, SpvOpSelect, tf, result2(s, &s->func, SpvOpFOrdLessThanEqual, tb, x, c_float(s, 0.0031308f)),
+		uint32_t srgb = encode ? result3(s, &s->func, SpvOpSelect, tf, result2(s, &s->func, SpvOpFOrdLessThanEqual, tb, x, c_float(s, 0.0031308f)),
 		                        fop2(s, SpvOpFMul, x, c_float(s, 12.92f)),
-		                        fop2(s, SpvOpFSub, fop2(s, SpvOpFMul, c_float(s, 1.055f), glsl2(s, GLSLPow, x, c_float(s, 1.0f / 2.4f))), c_float(s, 0.055f)));
-		uint32_t keep = result3(s, &s->func, SpvOpSelect, tf, enc, srgb, ch[c]);
+		                        fop2(s, SpvOpFSub, fop2(s, SpvOpFMul, c_float(s, 1.055f), glsl2(s, GLSLPow, x, c_float(s, 1.0f / 2.4f))), c_float(s, 0.055f))) : 0;
+		uint32_t keep = encode ? result3(s, &s->func, SpvOpSelect, tf, enc, srgb, ch[c]) : ch[c];
 		ch[c] = decode ? result3(s, &s->func, SpvOpSelect, tf, dec, lin, keep) : keep;
 	}
 	uint32_t id = nid(s); INS(&s->func, SpvOpCompositeConstruct, t_vec(s, tf, 4), id, ch[0], ch[1], ch[2], ch[3]);
@@ -1959,7 +2105,7 @@ static void canon_nondep_coord(Gen *g, const UsseIter *it, int cube, uint32_t *u
 	}
 }
 static void emit_sample_nondep(Gen *g, const UsseIter *it, const uint32_t sa_tex_unit[256], int *ok) {
-	Spv *s = &g->s; (void)sa_tex_unit;   /* non-dependent iterator sampling: the unit comes straight from fl->iters[].tex_unit, no SA lookup needed */
+	SRC(SRC_SAMPLE); Spv *s = &g->s; (void)sa_tex_unit;   /* non-dependent iterator sampling: the unit comes straight from fl->iters[].tex_unit, no SA lookup needed */
 	const int canon = canon_vary && !(it->point_coord && g->var_point) && it->tex_coord_src >= 0 && it->tex_coord_src < 10;
 	int base = !canon && it->tex_coord_src >= 0 && it->tex_coord_src < 10 && g->vl ? g->vl->o_tex[it->tex_coord_src] : -1;
 	uint32_t u = c_float(s, 0), v = c_float(s, 0), cw3 = 0;
@@ -2020,6 +2166,7 @@ static void emit_sample_nondep(Gen *g, const UsseIter *it, const uint32_t sa_tex
  * from (the GPU's own perspective-correct interpolator, via var_vary, instead of a software
  * barycentric blend). Packing follows usse_pack_iter: F16 or F32 per the iterator's format. */
 static void emit_frag_prologue(Gen *g, const uint32_t sa_tex_unit[256], int *ok) {
+	SRC(SRC_PROLOG);
 	const UsseFragLayout *fl = g->fl; if (!fl || (!g->vl && !canon_vary)) { if (!g->why[0]) snprintf(g->why, sizeof g->why, "no %s layout", fl ? "vertex" : "fragment"); *ok = 0; return; }
 	for (int i = 0; i < fl->niters && *ok; i++) {
 		const UsseIter *it = &fl->iters[i];
@@ -2109,6 +2256,7 @@ static uint32_t c_vec4(Spv *s, float v) { uint32_t id = nid(s), z = c_float(s, v
  * write it into the colour register; modes 3 and 4 write zeros (a program whose framebuffer read the blend
  * unit does instead: what it adds, X -- gfx_gpu.c; mode 4's second run writes ones, see the tap loop) */
 static void emit_frag_fetch(Gen *g, int *ok) {
+	SRC(SRC_PROLOG);
 	Spv *s = &g->s;
 	if (g->fetch == 3 || g->fetch == 4) { emit_frag_color_preload(g, c_vec4(s, 0.0f), ok); return; }
 	uint32_t texel = nid(s);
@@ -2130,6 +2278,7 @@ static void emit_frag_fetch(Gen *g, int *ok) {
 /* fragment-shader epilogue: usse_read_color -- the colour register's raw lanes in its declared type,
  * integer types normalized (U8 colour = /255), float types and C10 converted plainly */
 static void emit_frag_epilogue(Gen *g, int *ok) {
+	SRC(SRC_EPILOG);
 	const UsseFragLayout *fl = g->fl;
 	if (!fl) { *ok = 0; return; }
 	Spv *s = &g->s;
@@ -2195,6 +2344,7 @@ static void emit_frag_epilogue(Gen *g, int *ok) {
 	int norm = o.type == TY_U8 || o.type == TY_S8 || o.type == TY_U16 || o.type == TY_S16;
 	for (int c = 0; c < 4; c++) {
 		if (c >= n) { comp[c] = c_float(s, c == 3 ? 1.0f : 0.0f); continue; }
+		if (g->typed_on && !norm) { comp[c] = read_comp_f(g, &o, 0, c, ok); continue; }   /* the same conversion, a typed lane's float directly */
 		uint32_t raw = read_raw_comp(g, &o, 0, c, ok);
 		comp[c] = norm ? lane_to_float_norm_spv(s, raw, o.type) : lane_to_float_spv(s, raw, o.type);
 	}
@@ -2204,6 +2354,7 @@ static void emit_frag_epilogue(Gen *g, int *ok) {
 }
 /* vertex-shader epilogue: O[0..3] -> gl_Position, O[4..total_o) -> the varying Outputs, 4 words/Location */
 static void emit_vert_epilogue(Gen *g, int *ok) {
+	SRC(SRC_EPILOG);
 	Spv *s = &g->s;
 	UOperand o; memset(&o, 0, sizeof o); o.bank = BK_O; o.type = TY_F32; for (int c = 0; c < 4; c++) o.swiz[c] = (uint8_t)c;
 	uint32_t pos[4]; for (int c = 0; c < 4; c++) { o.num = (uint16_t)c; pos[c] = read_comp_f(g, &o, 0, 0, ok); }
@@ -2461,15 +2612,32 @@ static void emit_vertex_fetch(Gen *g, const UsseVfLayout *vf, int npa, int *ok) 
 	if (vf->instance_reg >= 0 && vf->instance_reg < npa) store(s, reg_word_ptr(g, 1, (uint32_t)vf->instance_reg), zero_w);
 }
 
-SpirvModule usse_spirv_translate(const UsseProgram *prog, const UsseVertexLayout *vl, const UsseFragLayout *fl,
+/* RECOMP_GPU_TYPED=1|2|3 (default off): fragment register words a program addresses only as F16 lanes are
+ * held as float variables, one per lane, instead of packed uint words -- no float-to-half on a write, no half-to-float or
+ * bit-field extract on a read. What a write keeps of its float: typed_round (1 truncated like usse.c's half, with its
+ * overflow to infinity; 2 the GPU's nearest half; 3 nothing cut). NOT the interpreter's bits below the normal half range (1)
+ * or at all (2, 3). The translation runs twice (see usse_spirv_translate). */
+static int typed_override = -1;
+void usse_spirv_set_typed(int mode) { typed_override = mode; }
+static int typed_mode(void) {
+	static int m = -1;
+	if (typed_override >= 0) return typed_override > 3 ? 1 : typed_override;
+	if (m < 0) { const char *e = getenv("RECOMP_GPU_TYPED"); m = !e || !*e || *e == '0' ? 0 : *e == '2' ? 2 : *e == '3' ? 3 : 1; }
+	return m;
+}
+static SpirvModule translate_impl(const UsseProgram *prog, const UsseVertexLayout *vl, const UsseFragLayout *fl,
                                   const uint32_t sa_tex_unit[256], int max_smp, int *smp_units_out, int *nsmp_out, int color_kind, uint32_t cube_mask, uint32_t snap_mask,
-                                  const UsseVfLayout *vf) {
+                                  const UsseVfLayout *vf, const uint8_t typed_in[3][160], uint8_t cls_out[4][160], uint8_t split_out[4]) {
 	SpirvModule m; memset(&m, 0, sizeof m);
 	Gen g; memset(&g, 0, sizeof g);
+	g.cur_op = -1;
+	if (typed_in) { g.typed_on = 1; memcpy(g.typed, typed_in, sizeof g.typed); g.typed_quant = (uint8_t)typed_mode(); }
 	memset(sa_read, 0, sizeof sa_read);
 	g.color_kind = color_kind;
 	Spv *s = &g.s;
+	memset(src_cnt, 0, sizeof src_cnt); src_tag = SRC_OP; src_buf = &g.s.func;
 	g.is_fragment = usse_is_fragment(prog);
+	g.srgb_possible = g.is_fragment ? srgb_possible : UINT32_MAX;
 	g.cube_mask = cube_mask;
 	g.snap_mask = g.is_fragment ? snap_mask : 0;
 	g.vl = vl; g.fl = fl; g.prog = prog;
@@ -2538,6 +2706,8 @@ SpirvModule usse_spirv_translate(const UsseProgram *prog, const UsseVertexLayout
 		}
 		for (int sl = 0; sl < 4; sl++) { g.indexed[sl] = (uint8_t)indexed[sl]; g.split[sl] = (uint8_t)(split_on && !indexed[sl]); }
 		g.ptr_func_u = t_ptr(s, SpvStorageFunction, t_u);
+		if (g.typed_on) g.ptr_func_f = t_ptr(s, SpvStorageFunction, t_float(s));   /* (only then: a module translated with the option off keeps its bytes) */
+		for (int sl = 0; sl < 3; sl++) if (!g.split[sl]) memset(g.typed[sl], 0, sizeof g.typed[sl]);   /* (only a split bank's words can be typed) */
 	}
 	if (!g.split[0]) g.var_r = global_var(s, ptr_arr160, SpvStoragePrivate, const_null_array(s, arr160));
 	if (!g.split[1]) g.var_pa = global_var(s, ptr_arr160, SpvStoragePrivate, const_null_array(s, arr160));
@@ -2777,6 +2947,7 @@ SpirvModule usse_spirv_translate(const UsseProgram *prog, const UsseVertexLayout
 	const uint32_t var_sa_now = g.var_sa;
 	uint32_t pcf_vars[6] = {g.var_r, g.var_pa, g.var_o, g.var_i, g.var_idx, g.var_p}, pcf_types[6], pcf_saved[6], pcf_step[2] = {0, 0}, pcf_acc = 0;
 	int8_t pcf_inc0[4][17]; memcpy(pcf_inc0, g.inc, sizeof pcf_inc0);
+	uint32_t lane_saved[3][160][2];
 	uint32_t split_saved[4][160];   /* a tap variant's split words at the save point, 0 for a word first touched later (its zero initialiser) */
 	if (taps > 1) {
 		pcf_types[0] = pcf_types[1] = pcf_types[2] = t_array(s, t_u, c_uint(s, 160), 160); pcf_types[3] = t_array(s, t_u, c_uint(s, 16), 16);
@@ -2784,6 +2955,8 @@ SpirvModule usse_spirv_translate(const UsseProgram *prog, const UsseVertexLayout
 		for (int k = 0; k < 6; k++) if (k >= 4 || !g.split[k]) pcf_saved[k] = load(s, pcf_types[k], pcf_vars[k]);
 		for (int k = 0; k < 4; k++) if (g.split[k]) for (int w = 0; w < 160; w++)   /* a split bank: the words touched so far, one by one */
 			split_saved[k][w] = g.word_var[k][w] ? load(s, t_u, g.word_var[k][w]) : 0;
+		for (int k = 0; k < 3; k++) for (int w = 0; w < 160; w++) for (int l = 0; l < 2; l++)   /* (typed lanes likewise) */
+			lane_saved[k][w][l] = g.lane_var[k][w][l] ? load(s, t_float(s), g.lane_var[k][w][l]) : 0;
 		for (int k = 0; k < 2 && !lerp && g.is_fragment; k++) {   /* the grid step in UV, UsseDrawUniforms.vfetch[0..1] */
 			uint32_t pw = nid(s); INS(&s->func, SpvOpAccessChain, g.ptr_sa_u, pw, g.var_sa, c_uint(s, 4), c_uint(s, (uint32_t)k));
 			pcf_step[k] = result1(s, &s->func, SpvOpBitcast, t_float(s), load(s, t_u, pw));
@@ -2796,6 +2969,8 @@ SpirvModule usse_spirv_translate(const UsseProgram *prog, const UsseVertexLayout
 				for (int k = 0; k < 6; k++) if (k >= 4 || !g.split[k]) store(s, pcf_vars[k], pcf_saved[k]);
 				for (int k = 0; k < 4; k++) if (g.split[k]) for (int w = 0; w < 160; w++)   /* every split word back to its saved value or 0 */
 					if (g.word_var[k][w]) store(s, g.word_var[k][w], split_saved[k][w] ? split_saved[k][w] : c_uint(s, 0));
+				for (int k = 0; k < 3; k++) for (int w = 0; w < 160; w++) for (int l = 0; l < 2; l++)
+					if (g.lane_var[k][w][l]) store(s, g.lane_var[k][w][l], lane_saved[k][w][l] ? lane_saved[k][w][l] : c_float(s, 0.0f));
 				memcpy(g.inc, pcf_inc0, sizeof pcf_inc0);
 			}
 			if (g.motion) { g.var_sa = tap ? g.var_sa_prev : var_sa_now; g.pos_only = tap; }
@@ -2826,7 +3001,7 @@ SpirvModule usse_spirv_translate(const UsseProgram *prog, const UsseVertexLayout
 #define BR_LIMIT(e) ((e).kind == 1 ? (e).back : (e).end)
 		for (int i = 0; i < n && ok; i++) {
 			const UOp *op = &code[i];
-			int consumed = 0;
+			int consumed = 0; g.cur_op = i | (op->op << 8);
 			while (nbr) {
 				if (brstack[nbr - 1].kind == 0 && brstack[nbr - 1].else_at == i) {   /* the then part's closing jump: the else part follows */
 					INS(&s->func, SpvOpBranch, brstack[nbr - 1].merge); INS(&s->func, SpvOpLabel, brstack[nbr - 1].else_lbl);
@@ -2977,6 +3152,7 @@ SpirvModule usse_spirv_translate(const UsseProgram *prog, const UsseVertexLayout
 		}
 		while (ok && nbr) { INS(&s->func, SpvOpBranch, brstack[nbr - 1].merge); INS(&s->func, SpvOpLabel, brstack[nbr - 1].merge); nbr--; }   /* ranges ending at the program's end */
 #undef BR_LIMIT
+		g.cur_op = -1;
 		if (ok) { if (g.is_fragment) emit_frag_epilogue(&g, &ok); else emit_vert_epilogue(&g, &ok); }
 		if (g.motion && ok && !tap) store(s, g.var_mv_cur, load(s, t_v4, g.var_pos));   /* (this frame's position, as gl_Position got it) */
 		if (taps > 1 && ok && g.is_fragment) { uint32_t col = load(s, t_v4, g.var_frag_color); if (lerp) lerp_col[tap] = col; else pcf_acc = pcf_acc ? result2(s, &s->func, SpvOpFAdd, t_v4, pcf_acc, col) : col; }
@@ -2993,6 +3169,19 @@ SpirvModule usse_spirv_translate(const UsseProgram *prog, const UsseVertexLayout
 		store(s, g.var_frag_color, id);
 	} else if (taps > 1 && ok && g.is_fragment) store(s, g.var_frag_color, result2(s, &s->func, 142 /*OpVectorTimesScalar*/, t_v4, pcf_acc, c_float(s, 1.0f / (float)taps)));
 	g.var_sa = var_sa_now; g.pos_only = 0;
+	if (ok && g.typed_fault) { snprintf(m.err, sizeof m.err, "internal: word access to a typed register lane"); ok = 0; }
+	if (cls_out) memcpy(cls_out, g.cls, sizeof g.cls);
+	{	const char *e = cls_out ? getenv("RECOMP_GPU_TYPED_LOG") : 0;   /* one line per fragment program: its F16-addressed words, and the ones another access keeps packed */
+		if (e && *e && *e != '0') {
+			int nt = 0, nm = 0; char mix[400]; int ml = 0; mix[0] = 0;
+			for (int sl = 0; sl < 3; sl++) for (int w = 0; w < 160; w++) {
+				if (g.cls[sl][w] == CLS_F16 && g.split[sl]) nt++;
+				else if (g.cls[sl][w] & CLS_F16) { nm++; if (ml < 360) ml += snprintf(mix + ml, sizeof mix - (size_t)ml, " %c%d@%d/op%d", "tpo"[sl], w, g.split[sl] ? (g.other_at[sl][w] < 0 ? -1 : g.other_at[sl][w] & 255) : -2, g.other_at[sl][w] < 0 ? -1 : g.other_at[sl][w] >> 8); }
+			}
+			fprintf(stderr, "typed-log hash=%08x typed_words=%d mixed_words=%d%s\n", usse_program_hash(prog), nt, nm, mix);
+		}
+	}
+	if (split_out) memcpy(split_out, g.split, sizeof g.split);
 	if (!ok && !m.err[0]) snprintf(m.err, sizeof m.err, "I/O setup failed: %s", g.why[0] ? g.why : "layout/colour type outside this pass's coverage");
 
 	if (max_smp >= 0 && smp_units_out) for (int i = 0; i < g.nsmp && i < max_smp; i++) smp_units_out[i] = g.smp_units[i];
@@ -3024,6 +3213,35 @@ SpirvModule usse_spirv_translate(const UsseProgram *prog, const UsseVertexLayout
 	finish_module(&m, s, entry_fn);
 	free(s->caps.w); free(s->ext.w); free(s->memmodel.w); free(s->entry.w); free(s->execmodes.w); free(s->decos.w); free(s->types.w); free(s->func.w); free(s->fvars.w);
 	return m;
+}
+
+SpirvModule usse_spirv_translate(const UsseProgram *prog, const UsseVertexLayout *vl, const UsseFragLayout *fl,
+                                  const uint32_t sa_tex_unit[256], int max_smp, int *smp_units_out, int *nsmp_out, int color_kind, uint32_t cube_mask, uint32_t snap_mask,
+                                  const UsseVfLayout *vf) {
+	if (!typed_mode() || !usse_is_fragment(prog))
+		return translate_impl(prog, vl, fl, sa_tex_unit, max_smp, smp_units_out, nsmp_out, color_kind, cube_mask, snap_mask, vf, 0, 0, 0);
+	/* the exact translation first, noting how each register word is addressed; then, when some word of a
+	 * split bank is only ever F16 lanes, the translation again with those words typed. Any failure of the second keeps the exact one */
+	uint8_t cls[4][160], split[4], typed[3][160]; int any = 0;
+	SpirvModule m0 = translate_impl(prog, vl, fl, sa_tex_unit, max_smp, smp_units_out, nsmp_out, color_kind, cube_mask, snap_mask, vf, 0, cls, split);
+	if (!m0.ok) return m0;
+	/* diagnostics for narrowing a picture difference down: RECOMP_GPU_TYPED_ONLY=<program hash, hex>[-<hash>] types that program (or hash range) alone,
+	 * RECOMP_GPU_TYPED_SLOTS=<bit mask: 1 TEMP, 2 PA, 4 O> those banks alone, RECOMP_GPU_TYPED_WORDS=<lo>-<hi> those word numbers alone */
+	static long only = -1; static uint32_t only_hi; static int slots = 7, wlo = 0, whi = 159;
+	if (only < 0) {
+		const char *e = getenv("RECOMP_GPU_TYPED_ONLY"); only = e && *e ? (long)strtoul(e, 0, 16) : 0; only_hi = e && strchr(e, '-') ? (uint32_t)strtoul(strchr(e, '-') + 1, 0, 16) : (uint32_t)only;
+		if ((e = getenv("RECOMP_GPU_TYPED_SLOTS")) && *e) slots = atoi(e);
+		if ((e = getenv("RECOMP_GPU_TYPED_WORDS")) && *e) { wlo = atoi(e); whi = strchr(e, '-') ? atoi(strchr(e, '-') + 1) : wlo; }
+	}
+	if (only && (usse_program_hash(prog) < (uint32_t)only || usse_program_hash(prog) > only_hi)) return m0;
+	for (int sl = 0; sl < 3; sl++) for (int w = 0; w < 160; w++) any |= typed[sl][w] = (uint8_t)(split[sl] && cls[sl][w] == CLS_F16 && (slots >> sl & 1) && w >= wlo && w <= whi);
+	if (!any) return m0;
+	usse_spirv_free(&m0);
+	SpirvModule m1 = translate_impl(prog, vl, fl, sa_tex_unit, max_smp, smp_units_out, nsmp_out, color_kind, cube_mask, snap_mask, vf, (const uint8_t (*)[160])typed, 0, 0);
+	if (m1.ok) return m1;
+	fprintf(stderr, "    gpu: typed translation of %08x gave up (%s): the exact module is used\n", usse_program_hash(prog), m1.err);
+	usse_spirv_free(&m1);
+	return translate_impl(prog, vl, fl, sa_tex_unit, max_smp, smp_units_out, nsmp_out, color_kind, cube_mask, snap_mask, vf, 0, 0, 0);   /* (again: the outputs and statics as an exact translation leaves them) */
 }
 
 SpirvModule usse_spirv_motion_fragment(void) {   /* (cur.xy/cur.w - prev.xy/prev.w) / 2: the pixel's move since the previous frame, in UV units */

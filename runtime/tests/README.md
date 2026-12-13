@@ -663,6 +663,18 @@ must equal the interpreter's colour words. fail-before: the four "split on" layo
 GPU execution (WSL with mesa-vulkan-drivers; Vulkan-Headers from <https://github.com/KhronosGroup/Vulkan-Headers>):
 
     cc -O1 -g -Wall -D_GNU_SOURCE -DUSSE_REGSPLIT_VK -I <Vulkan-Headers>/include -I ../gfx -I ../core -I ../../recompiler -I ../.. usse_regsplit_test.c ../gfx/usse.c ../gfx/usse_spirv.c -o /tmp/usse_regsplit_test -lm -ldl && VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json /tmp/usse_regsplit_test
+## Typed F16 register lanes in the GPU translator: `usse_typed_test.c`
+
+KZ-TRANSLATOR-01. With `RECOMP_GPU_TYPED=1`, a word of a split register bank that a fragment program only addresses as
+F16 lanes is held as two `Function` float variables, not a packed uint word: no software float-to-half on a write, no
+bit-field insert or extract. A hand-filled fragment layout (a COLOR0 iterator packed as F16 into PA0-1, the colour read
+back as F16) and one hand-encoded VBW are translated with the option off and in its three modes. Checked on the emitted
+instructions: off uses PackHalf2x16 and four bit-field inserts; typed has none and is under two thirds of the size; a raw-word
+read of PA0 keeps that word packed while PA1 is typed; a program without F16 lanes and an option-off translation keep
+their module bytes; spirv-val accepts every module (`SPIRV_VAL`). fail-before: the typed checks.
+
+    cc -O1 -g -Wall -D_GNU_SOURCE -I ../gfx -I ../core -I ../../recompiler -I ../.. usse_typed_test.c ../gfx/usse.c ../gfx/usse_spirv.c -o /tmp/usse_typed_test -lm && /tmp/usse_typed_test
+
 ## Android custom drivers' GPU family: `gpu_family_test.c`
 
 ANDROID-PERF-08. Checks `runtime/platform/android/driver/gpu_family.h`, how the Android driver picker tells an Adreno,
