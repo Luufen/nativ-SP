@@ -1236,16 +1236,28 @@ typedef struct { uint32_t addr, format, width, height, palette; int layout; int 
  * least recently used one replaced past either. It was a fixed 512 entries: a Killzone area that samples more than that a
  * frame thrashed it -- least-recently-used order evicts exactly what the next frame needs first, so the same 277 textures
  * were decoded and uploaded as new again every frame (250-435 a frame, 47-84 ms; 20-44 fps for 40 s, 2026-10-20). A
- * session's textures came to ~850 MB at most if all were kept. tex_index: the slot last found for an (address, format,
- * size) hash, checked against the entry on use -- a bind no longer scans the table. */
+ * session's textures came to ~850 MB at most if all were kept. Each cached slot is linked into its
+ * (address, format, size, palette) hash bucket. Hash collisions still require an exact comparison. */
 #define MAXTEX 4096
 static void tex_release_samplers(TexEntry *e);
 static TexEntry textures[MAXTEX]; static int ntextures; static uint64_t tex_clock, tex_bytes;
 #define TEX_INDEX 16384
-static uint16_t tex_index[TEX_INDEX];   /* slot + 1, 0 none */
-static unsigned tex_key(const GfxTexture *t) {
-	uint32_t h = t->data * 0x9E3779B1u ^ t->format * 0x85EBCA77u ^ (t->width << 16 | t->height) * 0xC2B2AE3Du;
+static uint16_t tex_index[TEX_INDEX], tex_next[MAXTEX];   /* slot + 1, 0 none */
+static unsigned tex_key(uint32_t addr, uint32_t format, uint32_t width, uint32_t height, uint32_t palette) {
+	uint32_t h = addr * 0x9E3779B1u ^ format * 0x85EBCA77u ^ (width << 16 | height) * 0xC2B2AE3Du ^ palette * 0x27D4EB2Du;
 	return (h ^ h >> 15) & (TEX_INDEX - 1);
+}
+static void tex_index_remove(TexEntry *entry) {
+	const uint16_t slot = (uint16_t)(entry - textures + 1);
+	const unsigned key = tex_key(entry->addr, entry->format, entry->width, entry->height, entry->palette);
+	uint16_t *link = &tex_index[key];
+	while (*link && *link != slot) link = &tex_next[*link - 1];
+	if (*link) *link = tex_next[slot - 1];
+}
+static void tex_index_add(TexEntry *entry, unsigned key) {
+	const uint16_t slot = (uint16_t)(entry - textures + 1);
+	tex_next[slot - 1] = tex_index[key];
+	tex_index[key] = slot;
 }
 static uint64_t tex_budget(void) {   /* RECOMP_GPU_TEX_BUDGET_MB, default 1024 */
 	static uint64_t b; if (!b) { const char *e = getenv("RECOMP_GPU_TEX_BUDGET_MB"); b = (uint64_t)(e && atoi(e) > 0 ? atoi(e) : 1024) << 20; }
@@ -1853,11 +1865,14 @@ static TexEntry *get_texture(const GfxTexture *t) {
 	int layout = (t->u_mode >> 4) & 3, watch = gwatch_on();
 	n_tex_binds++;
 	TexEntry *e = 0;   /* one entry per (address, format, size): a layout change re-decodes it in place */
-	const unsigned key = tex_key(t);
+	const unsigned key = tex_key(t->data, t->format, t->width, t->height, t->palette);
 	#define TEX_MATCH(x) ((x)->addr == t->data && (x)->format == t->format && (x)->width == t->width && (x)->height == t->height && (x)->palette == t->palette)
-	{ int hint = tex_index[key] - 1; if (hint >= 0 && hint < ntextures && TEX_MATCH(&textures[hint])) e = &textures[hint]; }
-	if (!e) for (int i = 0; i < ntextures; i++) { TexEntry *x = &textures[i]; if (TEX_MATCH(x)) { e = x; tex_index[key] = (uint16_t)(i + 1); break; } }
+	for (uint16_t link = tex_index[key]; link; link = tex_next[link - 1]) {
+		TexEntry *candidate = &textures[link - 1];
+		if (TEX_MATCH(candidate)) { e = candidate; break; }
+	}
 	#undef TEX_MATCH
+	const int new_key = !e;
 	if (e && e->ph && e->layout == layout && !e->full) {   /* the common case: nothing written over it since its last check */
 		int fresh = watch && !e->hot ? gwatch_unchanged(e->addr, e->span, &e->wclock) && (!tex_verify() || e->checked_frame == gpu_frame_no + 1)
 		                             : e->checked_frame == gpu_frame_no + 1;   /* hot, or no watch: once a frame */
@@ -1910,7 +1925,7 @@ static TexEntry *get_texture(const GfxTexture *t) {
 			if (x->tex && x->chash == ch && x->span == span && x->format == t->format && x->width == t->width && x->height == t->height && x->palette == t->palette && x->layout == layout && x->levels == lv) moved = x; }
 		if (moved) {
 			if (trace_sync()) fprintf(stderr, "gpu trace: texture %#x fmt %#x %ux%u u%#x: the same bytes as the one at %#x -- moved, not uploaded\n", t->data, t->format, t->width, t->height, t->u_mode, moved->addr);
-			e = moved; free(e->ph); e->ph = 0; e->addr = t->data; e->stale = 0; n_tex_moved++;
+			e = moved; tex_index_remove(e); free(e->ph); e->ph = 0; e->addr = t->data; e->stale = 0; n_tex_moved++;
 		}
 	}
 	if (!e) {
@@ -1921,6 +1936,7 @@ static TexEntry *get_texture(const GfxTexture *t) {
 			if (e->checked_frame == gpu_frame_no + 1) {   /* this frame's own textures don't fit: it thrashes again */
 				static int said; if (!said++) fprintf(stderr, "    gpu: the texture cache (%d entries, %llu MB) can't hold one frame's textures: re-uploads every frame from here (RECOMP_GPU_TEX_BUDGET_MB)\n", ntextures, (unsigned long long)(tex_bytes >> 20));
 			}
+			tex_index_remove(e);
 			tex_bytes -= e->bytes; pack_release(e);
 			batch_retire(e->tex, "texture released");   /* its samplers go too: they are only bound with it */
 			if (e->tex) SDL_ReleaseGPUTexture(gpu(), e->tex);
@@ -1930,7 +1946,7 @@ static TexEntry *get_texture(const GfxTexture *t) {
 		if (trace_sync()) fprintf(stderr, "gpu trace: texture %#x fmt %#x %ux%u u%#x uploaded: new\n", t->data, t->format, t->width, t->height, t->u_mode);
 		memset(e, 0, sizeof *e); e->addr = t->data; e->format = t->format; e->width = t->width; e->height = t->height; e->palette = t->palette; n_tex_new++;
 	}
-	tex_index[key] = (uint16_t)(e - textures + 1);
+	if (new_key) tex_index_add(e, key);
 	e->span = span; e->nph = tex_pages(t->data, span); e->ph = calloc(e->nph ? e->nph : 1, sizeof *e->ph);
 	e->hot = e->streak = e->calm = e->full = 0; e->big_frame = 0;
 	if (watch) e->wclock = gwatch_protect(e->addr, span);   /* before the bytes are hashed and decoded */
