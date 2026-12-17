@@ -43,6 +43,7 @@
  *     pointer, and RECOMP_OVERLAY_DUMP_UI picks what to force on screen (see overlay.h).
  */
 #include "imgui.h"
+#include "platform_defaults.h"
 #include "kb_bind.h"   /* (KB-MAP) KB_PS */
 #include "pad_bind.h"   /* (PAD-MAP) PAD_TRIGGER_* */
 #include "pad_rows.h"   /* (MAP-UI) the controller buttons by the pad's own names */
@@ -461,8 +462,8 @@ static void page_display(void) {
 		ImGui::EndDisabled();
 	}
 	if (gfx_gpu_target_scale_supported()) {
-		ui::row(ui_tr("display.full_res"), ui_tr("display.full_res_help"), note_int("full_res_world", settings_int("full_res_world", 1)));
-		{ bool on = settings_int("full_res_world", 1) != 0; if (ui::toggle("frw", &on)) { settings_set_int("full_res_world", on ? 1 : 0); save_settings(); } }
+		ui::row(ui_tr("display.full_res"), ui_tr("display.full_res_help"), note_int("full_res_world", settings_int("full_res_world", DEFAULT_FULL_RES_WORLD)));
+		{ bool on = settings_int("full_res_world", DEFAULT_FULL_RES_WORLD) != 0; if (ui::toggle("frw", &on)) { settings_set_int("full_res_world", on ? 1 : 0); save_settings(); } }
 	}
 	if (gfx_gpu_ssao_supported()) {
 		ui::row(ui_tr("display.ssao"), ui_tr("display.ssao_help"), note_int("ssao", settings_int("ssao", 1)));
@@ -670,6 +671,25 @@ static void controls_row_tr(int i, const char **a, const char **k, const char **
 static int player_pad_type(void); static bool steam_deck(void);   /* (below: the pad in hand, for its own button names) */
 static void page_controls(void) {
 	prefs_load();
+	/* (GYRO-AIM) the phone's own gyroscope steers the camera while the aim key is down: the first section of the
+	 * page, so it is easy to find (the menu speaks English or German only -- the font has no CJK glyphs) */
+	section_label(ui_tr("ctrl.gyro_aim_section"));
+	if (ui::rows_begin("gyroaim")) {
+		ui::row(ui_tr("ctrl.gyro_aim"), ui_tr("ctrl.gyro_aim_help"), note_int("gyro_aim", settings_int("gyro_aim", DEFAULT_GYRO_AIM)));
+		{ bool on = settings_int("gyro_aim", DEFAULT_GYRO_AIM) != 0; if (ui::toggle("ga", &on)) { settings_set_int("gyro_aim", on ? 1 : 0); save_settings(); } }
+		ui::row(ui_tr("ctrl.gyro_aim_turn"), ui_tr("ctrl.gyro_aim_turn_help"), note_int("gyro_aim_twist", settings_int("gyro_aim_twist", 0)));
+		{ char t0[48], t1[48];
+			const char *names[2] = {tr_suf(ui_tr("ctrl.gyro_aim_turn_tilt"), "##gt", t0, sizeof t0), tr_suf(ui_tr("ctrl.gyro_aim_turn_twist"), "##gt", t1, sizeof t1)};
+			int v = settings_int("gyro_aim_twist", 0) != 0; if (ui::segmented(names, 2, &v)) { settings_set_int("gyro_aim_twist", v); save_settings(); } }
+		ui::row(ui_tr("ctrl.gyro_aim_sens"), nullptr, note_flt("gyro_aim_sens", settings_float("gyro_aim_sens", DEFAULT_GYRO_AIM_SENS)));
+		{ static float gs = -1; static int epoch; if (gs < 0 || epoch != g_prefs_epoch) { gs = (float)settings_float("gyro_aim_sens", DEFAULT_GYRO_AIM_SENS); epoch = g_prefs_epoch; } ImGui::SetNextItemWidth(-FLT_MIN);
+		  if (ui::slider_float("##gas", &gs, 0.2f, 3.0f, "%.2f×")) { settings_set_float("gyro_aim_sens", gs); save_settings(); } }
+		ui::row(ui_tr("ctrl.gyro_aim_invert_x"), nullptr, note_int("gyro_aim_invert_x", settings_int("gyro_aim_invert_x", 0)));
+		{ bool iv = settings_int("gyro_aim_invert_x", 0) != 0; if (ui::toggle("gax", &iv)) { settings_set_int("gyro_aim_invert_x", iv ? 1 : 0); save_settings(); } }
+		ui::row(ui_tr("ctrl.gyro_aim_invert_y"), nullptr, note_int("gyro_aim_invert_y", settings_int("gyro_aim_invert_y", 0)));
+		{ bool iv = settings_int("gyro_aim_invert_y", 0) != 0; if (ui::toggle("gay", &iv)) { settings_set_int("gyro_aim_invert_y", iv ? 1 : 0); save_settings(); } }
+		ui::rows_end();
+	}
 	section_label(ui_tr("ctrl.input"));
 	if (ui::rows_begin("input")) {
 		ui::row(ui_tr("ctrl.play_with"), window_kbm_active() ? ui_tr("ctrl.play_with_kbm") : ui_tr("ctrl.play_with_pad"), note_s("input_mode"));
@@ -848,7 +868,7 @@ static void page_help(void) {
 			si.versions = ver; si.platform = SDL_GetPlatform(); si.sdl_version = sdl;
 			si.cpu = m.cpu_name; si.gpu = m.gpu_name;
 			si.win_w = (int)w; si.win_h = (int)h;
-			si.render_scale = settings_int("render_scale", 1);
+			si.render_scale = settings_int("render_scale", DEFAULT_RENDER_SCALE);
 			si.present_mode = window_present_mode();
 			si.frame_rate = fr_setting_for(settings_int("frame_rate", 30), settings_own_has("frame_rate"), display_frame_rates_fast());
 			cwd[0] = 0; if (char *d = SDL_GetCurrentDirectory()) { snprintf(cwd, sizeof cwd, "%s", d); SDL_free(d); }
@@ -1390,6 +1410,7 @@ static void build_perf_full(ImDrawList *dl) {
 /* (UI-01n) the on-screen buttons (touch_controls.h, the layout window.c presses by): translucent, a held one lit; the
  * face buttons as the Vita's shapes, the D-pad's arms lit by direction, a stick's knob under its finger */
 extern "C" int window_osb_state(float *size, unsigned *held, unsigned *bits, float knob[4]);
+extern "C" unsigned window_osb_hide(void);   /* (TOUCH-FREE) the controls a free finger replaced: not drawn) */
 extern "C" int window_osb_shown(void);   /* (SAVEDLG-TOUCH: they are a pad for the dialogs: render_frame keeps the gamepad flag while they show) */
 static bool g_force_osb;   /* RECOMP_OVERLAY_DUMP_UI=osb: shown, nothing held */
 static void build_osb(ImDrawList *dl) {
@@ -1398,13 +1419,14 @@ static void build_osb(ImDrawList *dl) {
 	if (g_force_osb) { shown = true; held = bits = 0; size = (float)settings_float("osb_size", 1.0); }
 	if (!shown || g_intro) return;
 	const ImVec2 ds = ImGui::GetIO().DisplaySize;
-	OsbLayout L; osb_layout(&L, ds.x, ds.y, size, OSB_PLATFORM_MENU && !overlay_dialog_active());
+	OsbLayout L; osb_layout_ex(&L, ds.x, ds.y, size, OSB_PLATFORM_MENU && !overlay_dialog_active(), window_osb_hide());
 	const float u = L.unit, lw = u * 0.045f > 1.5f ? u * 0.045f : 1.5f;
 	const ImU32 fill = IM_COL32(16, 18, 24, 96), lit = IM_COL32(255, 255, 255, 120), edge = IM_COL32(255, 255, 255, 150), ink = IM_COL32(255, 255, 255, 215);
 	ImFont *font = ImGui::GetFont(); const float fs = u * 0.38f;
 	auto label = [&](const OsbCtrl &c) {
-		const ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, c.label);
-		dl->AddText(font, fs, ImVec2(c.x + (c.w - ts.x) * 0.5f, c.y + (c.h - ts.y) * 0.5f), ink, c.label);
+		const float lfs = fs * (c.h > u ? c.h / u : 1.0f);   /* (AIM-BIG) a taller box carries a taller name */
+		const ImVec2 ts = font->CalcTextSizeA(lfs, FLT_MAX, 0.0f, c.label);
+		dl->AddText(font, lfs, ImVec2(c.x + (c.w - ts.x) * 0.5f, c.y + (c.h - ts.y) * 0.5f), ink, c.label);
 	};
 	for (int i = 0; i < OSB_N; i++) {
 		const OsbCtrl &c = L.c[i]; const bool on = (held >> i) & 1u;
@@ -1426,13 +1448,13 @@ static void build_osb(ImDrawList *dl) {
 				if (r.bit == OSB_BIT_RIGHT) dl->AddTriangleFilled(ImVec2(cm.x + s, cm.y), ImVec2(cm.x - s * 0.6f, cm.y - s), ImVec2(cm.x - s * 0.6f, cm.y + s), ink);
 			}
 		} else if (i == OSB_LSTICK || i == OSB_RSTICK) {   /* the ring, and the knob where the finger is (clamped to the ring) */
-			const float r = c.w * 0.5f; const int k = i == OSB_RSTICK;
+			const float r = c.w * 0.5f, kr = c.w * 0.183f; const int k = i == OSB_RSTICK;   /* (THUMB-01: the knob keeps its share of the ring) */
 			dl->AddCircleFilled(mid, r, fill, 48); dl->AddCircle(mid, r, edge, 48, lw);
 			ImVec2 kp = mid;
-			if (on) { float dx = knob[2 * k] - mid.x, dy = knob[2 * k + 1] - mid.y; const float d = std::sqrt(dx * dx + dy * dy), lim = r - u * 0.55f; if (d > lim && d > 0) { dx *= lim / d; dy *= lim / d; } kp = ImVec2(mid.x + dx, mid.y + dy); }
-			dl->AddCircleFilled(kp, u * 0.55f, on ? lit : IM_COL32(255, 255, 255, 60), 32); dl->AddCircle(kp, u * 0.55f, edge, 32, lw);
+			if (on) { float dx = knob[2 * k] - mid.x, dy = knob[2 * k + 1] - mid.y; const float d = std::sqrt(dx * dx + dy * dy), lim = r - kr; if (d > lim && d > 0) { dx *= lim / d; dy *= lim / d; } kp = ImVec2(mid.x + dx, mid.y + dy); }
+			dl->AddCircleFilled(kp, kr, on ? lit : IM_COL32(255, 255, 255, 60), 32); dl->AddCircle(kp, kr, edge, 32, lw);
 		} else if (c.round) {   /* a round button with its icon */
-			const float r = c.w * 0.5f, s = u * 0.2f;
+			const float r = c.w * 0.5f, s = c.w * 0.2f;   /* (THUMB-01: the icon keeps its share of the button) */
 			dl->AddCircleFilled(mid, r, on ? lit : fill, 32); dl->AddCircle(mid, r, edge, 32, lw);
 			if (i == OSB_TRIANGLE) dl->AddTriangle(ImVec2(mid.x, mid.y - s * 1.1f), ImVec2(mid.x - s * 1.1f, mid.y + s * 0.8f), ImVec2(mid.x + s * 1.1f, mid.y + s * 0.8f), ink, lw * 1.4f);
 			if (i == OSB_CIRCLE) dl->AddCircle(mid, s, ink, 24, lw * 1.4f);

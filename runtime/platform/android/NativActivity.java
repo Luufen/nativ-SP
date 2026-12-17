@@ -32,8 +32,10 @@ public class NativActivity extends SDLActivity {
     @Override
     protected void onCreate(Bundle state) {
         try { prepare(); } catch (Exception e) { Log.e(TAG, "the game's start could not be prepared", e); }
+        MobileOptions.prepare(this);
         prepareDriver();
         super.onCreate(state);
+        MobileOptions.applyDisplay(this);
     }
 
     private void prepareDriver() {

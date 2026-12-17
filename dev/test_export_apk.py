@@ -56,10 +56,11 @@ with tempfile.TemporaryDirectory() as tmp:   # the game's files: their id, the d
     open(os.path.join(a0, "eboot.bin"), "wb").write(b"\x7fSCE" + bytes(59) + b"\1")
     check("data id: eboot.bin's content changes it (same size)", apk.data_id(a0, "PCSZ00042") != i1)
     z = apk.write_data_zip(a0, os.path.join(tmp, "g-data.zip"), "PCSZ00042", "abc123")
-    zf = zipfile.ZipFile(z); names = zf.namelist()
-    check("data zip: nativ-data.txt first (title, id), then app0/... every file, stored", names[0] == "nativ-data.txt"
-          and zf.read(names[0]) == b"title PCSZ00042\nid abc123\n" and sorted(names[1:]) == ["app0/data/sub/.hidden", "app0/eboot.bin", "app0/sce_sys/param.sfo"]
-          and all(i.compress_type == zipfile.ZIP_STORED for i in zf.infolist()), names)
+    with zipfile.ZipFile(z) as zf:
+        names = zf.namelist()
+        check("data zip: nativ-data.txt first (title, id), then app0/... every file, stored", names[0] == "nativ-data.txt"
+              and zf.read(names[0]) == b"title PCSZ00042\nid abc123\n" and sorted(names[1:]) == ["app0/data/sub/.hidden", "app0/eboot.bin", "app0/sce_sys/param.sfo"]
+              and all(i.compress_type == zipfile.ZIP_STORED for i in zf.infolist()), names)
     check("data.txt: mode, id, file, bytes; a wrong mode is refused", apk.data_text("apart", "abc", "g-data.zip", 1064) == "mode apart\nid abc\nfile g-data.zip\nbytes 1064\n"
           and raises(apk.data_text, "both", "a", "b", 1))
 setup = open(os.path.join(ROOT, "runtime", "platform", "android", "SetupActivity.java"), encoding="utf-8").read()

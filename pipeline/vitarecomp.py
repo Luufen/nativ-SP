@@ -1564,7 +1564,12 @@ def cmd_export_apk(T, out, rest):
     if os.path.isfile(shipped): assets.append((shipped, "shaders.txt"))
     env = [tuple(w.partition("=")[::2]) for w in g.RUN_ENV.split() if "=" in w]
     env += [(k, v) for k, v in play_fixed_env(g, "$FILES/shaders.txt") if k != "RECOMP_ICON"]
-    if g.MODS: env.append(("RECOMP_MODULES", ",".join(f"$FILES/{m}.img" for m in g.MODS)))
+    # PCSD00001 has 18 SceUlt imports, all supported by the runtime.
+    # Only change Android launch selection. Leave the module image and original memory map intact.
+    mods = g.MODS
+    if g.TITLE_ID == "PCSD00001":
+        mods = [m for m in mods if m != "libult"]
+    if mods: env.append(("RECOMP_MODULES", ",".join(f"$FILES/{m}.img" for m in mods)))
     if g.LMODS: env.append(("RECOMP_LOAD_MODULES", ";".join(f"{g.LPATH[m]}=$FILES/{m}.img" for m in g.LMODS)))
     env += extra_env
     work = tempfile.mkdtemp(prefix="nativ-apk-")

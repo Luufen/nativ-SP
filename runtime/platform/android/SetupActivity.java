@@ -90,7 +90,9 @@ public class SetupActivity extends Activity {
         playButton.setVisibility(android.view.View.GONE);
         settings = new Button(this); settings.setText("Settings");
         settings.setOnClickListener(v -> showSettings());
-        box.addView(text); box.addView(bar); box.addView(pick); box.addView(playButton); box.addView(settings);
+        box.addView(text); box.addView(bar); box.addView(pick); box.addView(playButton);
+        MobileOptions.attach(this, box, playButton);
+        box.addView(settings);
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
         scroll.setBackgroundColor(Color.rgb(18, 20, 26));

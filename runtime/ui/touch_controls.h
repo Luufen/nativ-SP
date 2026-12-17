@@ -77,7 +77,85 @@ static inline void osb_layout(OsbLayout *L, float w, float h, float size, int me
 	}
 }
 
+#ifdef __ANDROID__
+#include <stdlib.h>
+static inline void osb_mobile_layout(OsbLayout *L, float w, float h, float size, int menu) {
+	if (!(size >= 0.75f)) size = size > 0 ? 0.75f : 1.0f;
+	if (size > 1.5f) size = 1.5f;
+	float u = osb_minf(w, h) * 0.085f * size;
+	u = osb_maxf(u, 44.0f);
+	u = osb_minf(u, osb_minf(h / 9.0f, w / 14.0f));   /* the columns fit: margin, L, gap, D-pad (3), gap, stick (3), margin */
+	const float m = u * 0.4f;
+	memset(L, 0, sizeof *L);
+	L->unit = u;
+	OsbCtrl *c = L->c;
+	/* (AIM-BIG) L and R are the keys a thumb goes for while the other thumb steers the camera: taller and wider
+	 * than the small ones, so a shot or a re-aim does not miss its key */
+	c[OSB_L] = (OsbCtrl){m, m, 2.6f * u, 1.5f * u, 0, OSB_BIT_L, "L"};
+	c[OSB_R] = (OsbCtrl){w - m - 2.6f * u, m, 2.6f * u, 1.5f * u, 0, OSB_BIT_R, "R"};
+	/* (THUMB-01) the two thumb clusters -- the left stick and the face diamond -- are mirror images of each other: the
+	 * same size (3 units of u2, a third bigger than the rest), the same distance in from the screen's edge (m2), the
+	 * same height (cy, at the bottom). The D-pad and the right stick sit above their column, half a unit apart (window.c's
+	 * touch_dpad / touch_look hide them and give their place to a finger on the picture). */
+	float u2 = u * 1.3f;
+	{	const float fit = osb_minf((h - 3.5f * u) / 4.2f, (w - 6.2f * u) / 8.4f);   /* both columns with what sits above them, and the Select-Start row between them */
+		if (u2 > fit) u2 = fit > u ? fit : u; }
+	const float m2 = u2 * 1.5f;
+	const float cy = h - m2 - 1.5f * u2;   /* the centre of both */
+	c[OSB_LSTICK] = (OsbCtrl){m2, cy - 1.5f * u2, 3.0f * u2, 3.0f * u2, 1, 0, ""};
+	const float fx = w - m2 - 1.5f * u2;   /* the face diamond's centre */
+	c[OSB_TRIANGLE] = (OsbCtrl){fx - 0.5f * u2, cy - 1.5f * u2, u2, u2, 1, OSB_BIT_TRIANGLE, "Triangle"};
+	c[OSB_CROSS]    = (OsbCtrl){fx - 0.5f * u2, cy + 0.5f * u2, u2, u2, 1, OSB_BIT_CROSS, "Cross"};
+	c[OSB_SQUARE]   = (OsbCtrl){fx - 1.5f * u2, cy - 0.5f * u2, u2, u2, 1, OSB_BIT_SQUARE, "Square"};
+	c[OSB_CIRCLE]   = (OsbCtrl){fx + 0.5f * u2, cy - 0.5f * u2, u2, u2, 1, OSB_BIT_CIRCLE, "Circle"};
+	const float ay = cy - 1.5f * u2 - 0.5f * u - 3.0f * u;   /* the top of what sits above them */
+	c[OSB_DPAD] = (OsbCtrl){m2, ay, 3.0f * u, 3.0f * u, 0, 0, ""};
+	c[OSB_RSTICK] = (OsbCtrl){w - m2 - 3.0f * u, ay, 3.0f * u, 3.0f * u, 1, 0, ""};
+	/* Select and Start keep their vertical centre when the host menu is between them. */
+	const float cx = w * 0.5f, sy = h - m - 0.8f * u, gap = (menu ? 0.62f : 0.1f) * u;
+	c[OSB_SELECT] = (OsbCtrl){cx - gap - 2.0f * u, sy, 2.0f * u, 0.8f * u, 0, OSB_BIT_SELECT, "Select"};
+	c[OSB_START]  = (OsbCtrl){cx + gap, sy, 2.0f * u, 0.8f * u, 0, OSB_BIT_START, "Start"};
+	if (menu) {
+		const float r = 0.46f * u;
+		c[OSB_MENU] = (OsbCtrl){cx - r, sy + 0.4f * u - r, 2.0f * r, 2.0f * r, 1, 0, ""};
+	}
+}
+
+/* Android landscape with free-look. Keep the lower-right gesture area clear. */
+static inline void osb_mobile_arc(OsbLayout *L, float w, float h, unsigned hide) {
+    if (!(hide & (1u << OSB_RSTICK)) || !(w >= 1.5f*h && h > 0)) return;
+    float d = 1.5f * L->unit;
+    if (d > 0.137f*h) d = 0.137f*h;
+    const float r = d * 0.5f;
+    /* Distance from right and top, in short-side units. */
+#define OSB_PLACE(id, right, top) do { \
+    OsbCtrl *p = &L->c[id]; \
+    if (p->w > 0) { p->x = w - (right)*h - r; p->y = (top)*h - r; p->w = p->h = d; } \
+} while (0)
+    OSB_PLACE(OSB_TRIANGLE, 0.162f, 0.382f);
+    OSB_PLACE(OSB_SQUARE,   0.172f, 0.589f);
+    OSB_PLACE(OSB_CIRCLE,   0.249f, 0.765f);
+    OSB_PLACE(OSB_CROSS,    0.444f, 0.862f);
+#undef OSB_PLACE
+}
+
+#endif
+
+static inline void osb_layout_ex(OsbLayout *L, float w, float h, float size, int menu, unsigned hide) {
+#ifdef __ANDROID__
+    int arc = getenv("NATIV_MOBILE_ARC") != NULL && (hide & (1u << OSB_RSTICK)) && w >= 1.5f*h && h > 0;
+    if (arc) osb_mobile_layout(L, w, h, size, menu);
+    else
+#endif
+    osb_layout(L, w, h, size, menu);
+	for (int i = 0; i < OSB_N; i++) if (hide & (1u << i)) { L->c[i].x = 0.0f; L->c[i].y = 0.0f; L->c[i].w = 0.0f; L->c[i].h = 0.0f; }
+#ifdef __ANDROID__
+    if (arc) osb_mobile_arc(L, w, h, hide);
+#endif
+}
+
 static inline int osb_inside(const OsbCtrl *c, float x, float y, float grow) {
+	if (c->w <= 0.0f) return 0;   /* (TOUCH-FREE) a control osb_layout_ex hid: no box, never hit */
 	if (c->round) {
 		const float r = c->w * 0.5f + grow, dx = x - (c->x + c->w * 0.5f), dy = y - (c->y + c->h * 0.5f);
 		return dx * dx + dy * dy <= r * r;
@@ -88,7 +166,10 @@ static inline int osb_inside(const OsbCtrl *c, float x, float y, float grow) {
 /* the control under a finger at x, y (window points), -1 for none: the face buttons first (they are small; a quarter unit
  * of slack each, not reaching a neighbour), then the rest */
 static inline int osb_hit(const OsbLayout *L, float x, float y) {
-	for (int i = OSB_TRIANGLE; i <= OSB_SQUARE; i++) if (osb_inside(&L->c[i], x, y, L->unit * 0.2f)) return i;
+	const float slack = (L->c[OSB_TRIANGLE].w > 0.0f ? L->c[OSB_TRIANGLE].w : L->unit) * 0.2f;   /* (THUMB-01: a fifth of a face button, however big they are) */
+	for (int i = OSB_TRIANGLE; i <= OSB_SQUARE; i++) if (osb_inside(&L->c[i], x, y, slack)) return i;
+	/* (AIM-BIG) L and R take a quarter unit of slack as well: a thumb that lands just beside one still presses it */
+	for (int i = OSB_L; i <= OSB_R; i++) if (osb_inside(&L->c[i], x, y, L->unit * 0.25f)) return i;
 	for (int i = 0; i < OSB_N; i++) if (i < OSB_TRIANGLE || i > OSB_SQUARE) if (osb_inside(&L->c[i], x, y, 0)) return i;
 	return -1;
 }
@@ -133,5 +214,19 @@ static inline int osb_mode_parse(const char *s) {
  * landed after the last controller / keyboard input) and no controller is connected (pad: 1 one is) -- a controller in
  * hand plays the game; a touch then is the touch screen, not a reason for buttons on top of the picture */
 static inline int osb_visible(int mode, int touch_last, int pad) { return mode == OSB_ON || (mode == OSB_AUTO && touch_last && !pad); }
+
+/* (TOUCH-FREE) a finger that landed on the bare picture at x0, y0 and has moved to x, y: the stick it drives -- a ring
+ * of radius r around where it landed, full tilt at its edge (beyond it, the same direction at full tilt). */
+static inline void osb_free_stick(float x0, float y0, float x, float y, float r, unsigned char *sx, unsigned char *sy) {
+	const OsbCtrl c = {x0 - r, y0 - r, 2.0f * r, 2.0f * r, 1, 0, ""};
+	osb_stick(&c, x, y, sx, sy);
+}
+/* ... and the D-pad it drives: eight ways from where it landed, nothing within a third of a unit of it. */
+static inline unsigned osb_free_dpad(float x0, float y0, float x, float y, float unit) {
+	OsbLayout T; memset(&T, 0, sizeof T);
+	T.unit = unit;
+	T.c[OSB_DPAD] = (OsbCtrl){x0 - 1.5f * unit, y0 - 1.5f * unit, 3.0f * unit, 3.0f * unit, 0, 0, ""};
+	return osb_bits(&T, OSB_DPAD, x, y);
+}
 
 #endif

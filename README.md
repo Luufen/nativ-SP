@@ -1,6 +1,10 @@
 # Project Nativ: unofficial fork
 
-[This repository](https://github.com/Luufen/nativ-SP) is a community fork of [Project Nativ](https://github.com/TheLostPantheon/nativ),
+**Android mobile profiles** · [English](ANDROID.md) · [中文说明](README.zh-CN.md)
+
+This fork adds per-game quality presets, aspect selection, touch controls and gyro aiming to Android exports. The first enabled profile is PCSD00001. See the guides for build steps, settings and limits.
+
+[The upstream repository](https://github.com/Luufen/nativ-SP) is a community fork of [Project Nativ](https://github.com/TheLostPantheon/nativ),
 not an official release; the original README follows [below](#project-nativ). It adds packs for more games, so
 Nativ can rebuild your own copy of them, a launcher and in-game menu you can use with a controller or a touch
 screen alone, and exports for a Steam Deck and for Android. Its releases are tagged `vX.Y.Z-lfN` (based on upstream

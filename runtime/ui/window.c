@@ -101,6 +101,10 @@ static volatile int tp_down[TP_FINGERS], tp_port[TP_FINGERS], tp_x[TP_FINGERS], 
 /* a touchscreen's own fingers (screen_finger): the front panel where each touches the picture, the rear with RB held as it lands */
 enum { ST_FINGERS = 6 };
 static volatile int st_down[ST_FINGERS], st_port[ST_FINGERS], st_x[ST_FINGERS], st_y[ST_FINGERS]; static SDL_FingerID st_id[ST_FINGERS];
+static float st_wx0[ST_FINGERS], st_wy0[ST_FINGERS];   /* (TOUCH-FREE) where each screen finger landed, window points */
+/* (TOUCH-FREE) a finger that landed outside the picture (the bars at the sides): nobody's -- not the touch screen's --
+ * but it becomes the camera's or the D-pad's when it drags, like one that landed on the picture */
+static int bf_down[ST_FINGERS]; static SDL_FingerID bf_id[ST_FINGERS]; static float bf_x0[ST_FINGERS], bf_y0[ST_FINGERS];
 static volatile int cur_mode;              /* 0 off, 1 front (LB held), 2 rear (RB held) */
 static volatile int cur_down, cur_x[2] = {960, 960}, cur_y[2] = {544, (REAR_Y0 + REAR_Y1) / 2};
 /* Two cursors (two-finger gestures -- Killzone's valves): while a bumper is held, once BOTH sticks have moved the cursor
@@ -186,26 +190,88 @@ static int osb_mode = OSB_AUTO; static float osb_size = 1.0f;
 static volatile int osb_touch_last;   /* (auto) the last input was a finger on the screen */
 static int osb_fdown[ST_FINGERS], osb_fctl[ST_FINGERS]; static SDL_FingerID osb_fid[ST_FINGERS]; static float osb_fx[ST_FINGERS], osb_fy[ST_FINGERS];
 static volatile unsigned osb_buttons, osb_held;   /* the Vita buttons they press; which controls a finger holds (1 << OSB_*) */
+static volatile int osb_aiming;   /* (GYRO-AIM) the aim key is down: the gyro owns the camera */
 static volatile int osb_stick_on[2]; static volatile uint8_t osb_sv[4]; static volatile float osb_knob[4];
 static OsbLayout osb_L;
+/* (TOUCH-FREE) "touch_look" / "touch_move" / "touch_dpad" (RECOMP_TOUCH_LOOK / RECOMP_TOUCH_MOVE / RECOMP_TOUCH_DPAD,
+ * 1 = on): a finger that lands on the bare picture or on the bars beside it -- on no on-screen control -- drives the
+ * right stick (the camera) from where it landed, on either half of the screen; "touch_move" gives the left half to the
+ * left stick instead (walking, the carousel menus) and "touch_dpad" to the D-pad (touch_move first). A tap never gets
+ * this far: it stays the touch panel's, the game's own (its menus, its "Touch to Start"). The control a free finger
+ * replaces is neither drawn nor hit. One finger each; "touch_look_range" / "touch_move_range" (1.0) are how many units
+ * of drag reach full tilt. */
+enum { OSB_FLOOK = OSB_N, OSB_FDPAD, OSB_FMOVE };   /* what a free finger holds: not controls of their own (nothing drawn for them) */
+static int touch_look, touch_dpad, touch_move; static float touch_look_range = 1.0f, touch_move_range = 1.0f;
+/* (TOUCH-FREE) "touch_panel_drag" (RECOMP_TOUCH_PANEL_DRAG, 1 = on): a finger that has become a free one (the camera's)
+ * stays the touch panel's as well -- the game's own touch drags (a carousel menu, a list) keep working under the
+ * camera's. A finger on an on-screen button, and one that landed on the bars, is its control's alone. */
+static int touch_panel_drag;
+static unsigned osb_hide;   /* the controls the free fingers replace (1 << OSB_*) */
+static float osb_fox[ST_FINGERS], osb_foy[ST_FINGERS];   /* where a free finger landed */
+/* (AIM-TOGGLE) "aim_toggle" (RECOMP_AIM_TOGGLE, 1 = on): the L button is a switch -- one tap holds L down until the next
+ * tap lets it go -- so the thumb that aimed is free to fire or to steer. "aim_look_scale" (RECOMP_AIM_LOOK_SCALE, 1.0)
+ * is how much of the camera's tilt gets through while L is down, so aiming turns slower and steadier than looking round. */
+static int osb_aim_toggle; static float osb_aim_scale = 1.0f;
+static volatile int osb_aim_latch;   /* the switch is on: L is held although no finger is on it */
+unsigned window_osb_hide(void) { return osb_hide; }   /* for overlay.cpp's drawing */
 static void osb_reload(void) {
 	char b[8]; osb_mode = getenv("RECOMP_OSB") ? osb_mode_parse(getenv("RECOMP_OSB")) : osb_mode_parse(settings_str("osb", "auto", b, sizeof b));
 	osb_size = (float)settings_float("osb_size", 1.0);
+	touch_look = getenv("RECOMP_TOUCH_LOOK") ? atoi(getenv("RECOMP_TOUCH_LOOK")) != 0 : settings_int("touch_look", DEFAULT_TOUCH_LOOK) != 0;
+	touch_dpad = getenv("RECOMP_TOUCH_DPAD") ? atoi(getenv("RECOMP_TOUCH_DPAD")) != 0 : settings_int("touch_dpad", 0) != 0;
+	touch_move = getenv("RECOMP_TOUCH_MOVE") ? atoi(getenv("RECOMP_TOUCH_MOVE")) != 0 : settings_int("touch_move", 0) != 0;
+	touch_panel_drag = getenv("RECOMP_TOUCH_PANEL_DRAG") ? atoi(getenv("RECOMP_TOUCH_PANEL_DRAG")) != 0 : settings_int("touch_panel_drag", DEFAULT_TOUCH_PANEL_DRAG) != 0;
+	touch_look_range = (float)settings_float("touch_look_range", DEFAULT_TOUCH_LOOK_RANGE);
+	if (!(touch_look_range >= 0.5f)) touch_look_range = 0.5f;
+	if (touch_look_range > 4.0f) touch_look_range = 4.0f;
+	touch_move_range = (float)settings_float("touch_move_range", 1.0);
+	if (!(touch_move_range >= 0.5f)) touch_move_range = 0.5f;
+	if (touch_move_range > 4.0f) touch_move_range = 4.0f;
+	osb_aim_toggle = getenv("RECOMP_AIM_TOGGLE") ? atoi(getenv("RECOMP_AIM_TOGGLE")) != 0 : settings_int("aim_toggle", DEFAULT_AIM_TOGGLE) != 0;
+	osb_aim_scale = (float)settings_float("aim_look_scale", DEFAULT_AIM_LOOK_SCALE);
+	if (!(osb_aim_scale >= 0.1f)) osb_aim_scale = 0.1f;
+	if (osb_aim_scale > 1.0f) osb_aim_scale = 1.0f;
+	/* (the D-pad is drawn again once the left half is the stick's -- "osb_dpad" 0 keeps it off the screen) */
+	osb_hide = (getenv("NATIV_HIDE_MENU") ? 1u << OSB_MENU : 0) | (touch_look ? 1u << OSB_RSTICK : 0) | ((touch_dpad && !touch_move) || !settings_int("osb_dpad", DEFAULT_OSB_DPAD) ? 1u << OSB_DPAD : 0);
 }
 static void osb_update(void) {   /* the fingers on them -> the buttons, the sticks, what's drawn pressed */
 	unsigned bits = 0, held = 0; int on[2] = {0, 0};
+	/* (AIM-TOGGLE) L is down: the switch says so, or a finger holds it (the switch off) */
+	int aim = osb_aim_toggle ? osb_aim_latch : 0;
+	if (!osb_aim_toggle) for (int i = 0; i < ST_FINGERS; i++) if (osb_fdown[i] && osb_fctl[i] == OSB_L) aim = 1;
 	for (int i = 0; i < ST_FINGERS; i++) {
 		if (!osb_fdown[i]) continue;
 		const int c = osb_fctl[i]; held |= 1u << c;
-		if (c == OSB_LSTICK || c == OSB_RSTICK) {
-			const int k = c == OSB_RSTICK; uint8_t sx, sy; osb_stick(&osb_L.c[c], osb_fx[i], osb_fy[i], &sx, &sy);
+		if (c == OSB_LSTICK || c == OSB_RSTICK || c == OSB_FLOOK || c == OSB_FMOVE) {
+			const int k = c != OSB_LSTICK && c != OSB_FMOVE; uint8_t sx, sy;
+			if (c == OSB_FLOOK || c == OSB_FMOVE) {
+				float r = osb_L.unit * (c == OSB_FLOOK ? touch_look_range : touch_move_range); if (r < 1.0f) r = 1.0f;
+				osb_free_stick(osb_fox[i], osb_foy[i], osb_fx[i], osb_fy[i], r, &sx, &sy);
+				if (c == OSB_FMOVE) held |= 1u << OSB_LSTICK;   /* (the ring's knob leans the way the free finger has it) */
+			}
+			else osb_stick(&osb_L.c[c], osb_fx[i], osb_fy[i], &sx, &sy);
+			if (k == 1 && aim && osb_aim_scale < 1.0f) {   /* (AIM-TOGGLE) aiming: the camera turns slower -- but only what is past the
+			 * stick's own dead zone, so a small drag still moves it and the aim does not feel dead */
+				const float dz = 15.0f; float dx = sx - 128.0f, dy = sy - 128.0f;
+				if (dx > dz) dx = dz + (dx - dz) * osb_aim_scale; else if (dx < -dz) dx = -dz + (dx + dz) * osb_aim_scale;
+				if (dy > dz) dy = dz + (dy - dz) * osb_aim_scale; else if (dy < -dz) dy = -dz + (dy + dz) * osb_aim_scale;
+				sx = (uint8_t)(128.0f + dx); sy = (uint8_t)(128.0f + dy);
+			}
 			osb_sv[2 * k] = sx; osb_sv[2 * k + 1] = sy; osb_knob[2 * k] = osb_fx[i]; osb_knob[2 * k + 1] = osb_fy[i]; on[k] = 1;
-		} else bits |= osb_bits(&osb_L, c, osb_fx[i], osb_fy[i]);
+		} else if (c == OSB_FDPAD) bits |= osb_free_dpad(osb_fox[i], osb_foy[i], osb_fx[i], osb_fy[i], osb_L.unit);
+		else if (!(osb_aim_toggle && c == OSB_L)) bits |= osb_bits(&osb_L, c, osb_fx[i], osb_fy[i]);   /* (AIM-TOGGLE: a finger on L flips the switch instead) */
 	}
+	if (aim) { bits |= OSB_BIT_L; held |= 1u << OSB_L; }   /* (AIM-TOGGLE) held by the switch: pressed, and drawn lit */
+	osb_aiming = aim;   /* (GYRO-AIM) the gyro aims while the aim key is down */
 	osb_buttons = bits; osb_held = held; osb_stick_on[0] = on[0]; osb_stick_on[1] = on[1];
 }
-static void osb_release(void) { for (int i = 0; i < ST_FINGERS; i++) osb_fdown[i] = 0; osb_update(); }
+static void osb_release(void) { for (int i = 0; i < ST_FINGERS; i++) osb_fdown[i] = 0; osb_aim_latch = 0; osb_update(); }   /* (AIM-TOGGLE: the switch lets go too) */
 int window_gamepad_connected(void);
+/* (TOUCH-FREE) free fingers take the bare picture only while the on-screen controls are in play (not switched off, no
+ * controller in hand -- a pad plays the game, and a finger then is the touch screen) */
+static int osb_free_on(void) { return (touch_look || touch_dpad || touch_move) && osb_mode != OSB_OFF && !window_gamepad_connected(); }
+/* how far a finger must drag from where it landed to stop being a tap: a quarter of a unit, never under 16 points */
+static float osb_free_th(void) { const float t = osb_L.unit * 0.25f; return t > 16.0f ? t : 16.0f; }
 int window_osb_mode(void) { return osb_mode; }   /* (UI-02e: the start hint names the off switch while they can show) */
 int window_osb_shown(void) { return osb_visible(osb_mode, osb_touch_last, window_gamepad_connected()); }   /* (UI-02e: auto never with a controller connected) */
 /* for overlay.cpp's drawing: shown now; the size setting, which controls a finger holds, the D-pad's directions, the stick
@@ -216,6 +282,62 @@ int window_osb_state(float *size, unsigned *held, unsigned *bits, float knob[4])
 }
 /* a controller or the keyboard took over: auto hides them, and what a finger held on them lets go */
 static void osb_other_input(void) { if (osb_touch_last) { osb_touch_last = 0; if (osb_mode == OSB_AUTO) osb_release(); } }
+/* (GYRO-AIM) the phone's own gyroscope aims, while the aim key is down: the camera's right stick follows the twist of
+ * the device. Rate control, not an angle: the stick falls back to the middle when the phone is still, so it cannot drift.
+ * "gyro_aim" (RECOMP_GYRO_AIM) turns it on, "gyro_aim_sens" (RECOMP_GYRO_AIM_SENS) how hard a twist turns the camera,
+ * "gyro_aim_invert_x" / "_y" (RECOMP_GYRO_AIM_INVERT_X / _Y) flip one axis each, for the phone's other way round. */
+static SDL_Sensor *gyro; static SDL_SensorID gyro_id;
+static volatile float gyro_f[3];      /* the smoothed rate, rad/s (the window thread writes it) */
+static volatile uint64_t gyro_at;     /* when the last sample came (ns) */
+static int gyro_aim; static float gyro_sens = 1.0f; static int gyro_inv_x, gyro_inv_y, gyro_flip, gyro_twist;
+/* the rate under which the phone counts as still: the stick leaves its middle in one smooth step */
+static float gyro_dead(float v) { const float dz = 0.04f, a = v < 0 ? -v : v; if (a <= dz) return 0.0f; return (v < 0 ? -1.0f : 1.0f) * (a - dz); }
+static void gyro_open(void) {
+	if (gyro) return;
+	if (!SDL_WasInit(SDL_INIT_EVENTS)) return;   /* SDL is not up yet */
+	if (!SDL_WasInit(SDL_INIT_SENSOR) && !SDL_InitSubSystem(SDL_INIT_SENSOR)) { fprintf(stderr, "gyro: no sensor subsystem: %s\n", SDL_GetError()); return; }
+	int n = 0; SDL_SensorID *ids = SDL_GetSensors(&n);
+	for (int i = 0; i < n; i++) if (SDL_GetSensorTypeForID(ids[i]) == SDL_SENSOR_GYRO) { gyro_id = ids[i]; break; }
+	if (ids) SDL_free(ids);
+	if (!gyro_id) { fprintf(stderr, "gyro: this device has no gyroscope\n"); return; }
+	gyro = SDL_OpenSensor(gyro_id);
+	if (!gyro) { fprintf(stderr, "gyro: cannot open %s: %s\n", SDL_GetSensorNameForID(gyro_id), SDL_GetError()); return; }
+	gyro_flip = SDL_GetCurrentDisplayOrientation(SDL_GetPrimaryDisplay()) == SDL_ORIENTATION_LANDSCAPE_FLIPPED;
+	fprintf(stderr, "gyro: %s open, aiming with it (the device's top is on the %s)\n", SDL_GetSensorNameForID(gyro_id), gyro_flip ? "left" : "right");
+}
+static void gyro_reload(void) {
+	gyro_aim = getenv("RECOMP_GYRO_AIM") ? atoi(getenv("RECOMP_GYRO_AIM")) != 0 : settings_int("gyro_aim", DEFAULT_GYRO_AIM) != 0;
+	gyro_sens = (float)settings_float("gyro_aim_sens", DEFAULT_GYRO_AIM_SENS);
+	if (!(gyro_sens >= 0.1f)) gyro_sens = 0.1f;
+	if (gyro_sens > 4.0f) gyro_sens = 4.0f;
+	gyro_inv_x = settings_int("gyro_aim_invert_x", DEFAULT_GYRO_AIM_INVERT_X) != 0;
+	gyro_inv_y = settings_int("gyro_aim_invert_y", DEFAULT_GYRO_AIM_INVERT_Y) != 0;
+	gyro_twist = settings_int("gyro_aim_twist", DEFAULT_GYRO_AIM_TWIST) != 0;
+	if (gyro_aim) gyro_open();
+	else if (gyro) { SDL_CloseSensor(gyro); gyro = 0; gyro_id = 0; }
+}
+/* (GYRO-AIM) the camera while aiming: the device's twist turns it left and right, its tilt up and down */
+static void gyro_aim_stick(uint8_t *sx, uint8_t *sy) {
+	*sx = 128; *sy = 128;
+	if (!gyro) return;
+	const uint64_t now = SDL_GetTicksNS();
+	if (now - gyro_at > 300000000ull) return;   /* no sample for a while: the phone is still, or the app was away */
+	/* the phone's own axes are its own (portrait): the screen's vertical is the device's X, the screen's
+	 * horizontal the device's Y, the screen's normal the device's Z. Rolling the phone (its left and right edges
+	 * dipping) turns the view left and right -- the natural grip for a phone held in both hands; twisting it (the
+	 * steering-wheel motion) can be chosen instead. The pitch, the top of the phone away or toward, aims up and down. */
+	const float roll  = gyro_flip ? gyro_f[0] : -gyro_f[0];   /* about the screen's vertical axis: the device's X */
+	const float pitch = gyro_flip ? -gyro_f[1] : gyro_f[1];   /* about the screen's horizontal axis: the device's Y */
+	float x = gyro_twist ? -gyro_f[2] : roll;   /* rolling to the right turns the view right; a clockwise twist does too */
+	float y = pitch;                            /* the top away aims up */
+	if (gyro_inv_x) x = -x;
+	if (gyro_inv_y) y = -y;
+	const float k = 255.0f * gyro_sens;  /* the stick's full tilt at about half a radian a second: a slow, deliberate tilt of the phone still moves the view */
+	float vx = gyro_dead(x) * k, vy = gyro_dead(y) * k;
+	if (vx > 127.0f) vx = 127.0f; if (vx < -127.0f) vx = -127.0f;
+	if (vy > 127.0f) vy = 127.0f; if (vy < -127.0f) vy = -127.0f;
+	*sx = (uint8_t)(128.0f + vx); *sy = (uint8_t)(128.0f + vy);
+}
 /* (UI-02b) the player's controller: settings "pad_device" names one (SDL's name for it; "" = automatic, the first one).
  * pad_choose opens that one when it is connected, else the first one there -- as a pad connects or goes, and when the
  * setting may have changed (the menu closed): a chosen pad that is gone falls back to another instead of to none, and
@@ -233,6 +355,7 @@ static void kb_reload(void) {   /* the bindings from settings (at start, and whe
 	}
 	char sb[16]; shoulders_swapped = !strcmp(settings_str("shoulder_buttons", "triggers", sb, sizeof sb), "bumpers");
 	osb_reload();
+	gyro_reload();   /* (GYRO-AIM) */
 	stick_reload();   /* (UI-04b) */
 	{	char b[128]; snprintf(pad_want, sizeof pad_want, "%s", settings_str("pad_device", "", b, sizeof b)); pad_rechoose = 1; }   /* (UI-02b) */
 }
@@ -529,7 +652,7 @@ static void gamepad_touch_release(void) {
 	osb_release();   /* (and a finger on an on-screen button) */
 	twist_pad = 0; twist_down = twist_drag;
 	mouse_rear_down = 0;
-	for (int i = 0; i < ST_FINGERS; i++) st_down[i] = 0;   /* (and the screen's fingers: the menu takes the screen) */
+	for (int i = 0; i < ST_FINGERS; i++) { st_down[i] = 0; bf_down[i] = 0; }   /* (and the screen's fingers, the bars' too: the menu takes the screen) */
 }
 /* A touchscreen (SDL's direct touch devices: a laptop's or a handheld's screen; a trackpad's fingers stay the mouse, unless
  * RECOMP_TOUCH_ANY=1, which takes any touch device's, a Mac trackpad's included, as the screen's: a multi-touch test without a
@@ -568,7 +691,7 @@ static int osb_finger(const SDL_Event *e, float mx, float my, int w, int h, int 
 		if (e->type == SDL_EVENT_FINGER_UP || e->type == SDL_EVENT_FINGER_CANCELED) {
 			osb_fdown[j] = 0;
 			if (menu && osb_fctl[j] == OSB_MENU && e->type == SDL_EVENT_FINGER_UP) {
-				osb_layout(&osb_L, (float)w, (float)h, osb_size, menu);
+				osb_layout_ex(&osb_L, (float)w, (float)h, osb_size, menu, osb_hide);
 				if (osb_inside(&osb_L.c[OSB_MENU], mx, my, 0)) overlay_open();
 			}
 		} else {
@@ -577,13 +700,34 @@ static int osb_finger(const SDL_Event *e, float mx, float my, int w, int h, int 
 		}
 		osb_update(); return 1;
 	}
-	if (e->type == SDL_EVENT_FINGER_DOWN && shown) {
-		osb_layout(&osb_L, (float)w, (float)h, osb_size, menu);
-		const int c = osb_hit(&osb_L, mx, my);
+	if (e->type == SDL_EVENT_FINGER_DOWN) {
+		osb_layout_ex(&osb_L, (float)w, (float)h, osb_size, menu, osb_hide);
+		const int c = shown ? osb_hit(&osb_L, mx, my) : -1;
 		if (c >= 0) for (int j = 0; j < ST_FINGERS; j++) if (!osb_fdown[j]) {
 			osb_fdown[j] = 1; osb_fid[j] = e->tfinger.fingerID; osb_fctl[j] = c; osb_fx[j] = mx; osb_fy[j] = my;
+			if (osb_aim_toggle && c == OSB_L) osb_aim_latch = !osb_aim_latch;   /* (AIM-TOGGLE) a tap flips the switch; R is another finger's, so both can be down at once */
 			osb_update(); return 1;
 		}
+		/* (TOUCH-FREE) a finger on the bare picture stays the touch screen's here -- a tap is the game's (its "Touch to
+		 * Start", its touch actions); osb_free_take takes it over once it has dragged */
+	}
+	return 0;
+}
+/* (TOUCH-FREE) a screen finger that has dragged from x0, y0 to mx, my (window points) stops being the touch screen's and
+ * becomes the right stick's (either half; the left half's the left stick's with touch_move, the D-pad's with touch_dpad)
+ * -- one finger each. All are centred where the finger landed, so the whole drag counts (nothing is lost to the tap's
+ * own travel). 1: taken; 0: still the panel's. */
+static int osb_free_take(SDL_FingerID id, float mx, float my, float x0, float y0, int w, int h, int free_ok) {
+	if (!free_ok || !osb_free_on()) return 0;
+	const int right = mx >= (float)w * 0.5f;
+	const int want = right ? (touch_look ? OSB_FLOOK : -1) : (touch_move ? OSB_FMOVE : touch_dpad ? OSB_FDPAD : touch_look ? OSB_FLOOK : -1);
+	if (want < 0) return 0;
+	for (int j = 0; j < ST_FINGERS; j++) if (osb_fdown[j] && (osb_fctl[j] == want || (want == OSB_FMOVE && osb_fctl[j] == OSB_LSTICK))) return 0;   /* one finger each (and the ring's own) */
+	for (int j = 0; j < ST_FINGERS; j++) if (!osb_fdown[j]) {
+		osb_fdown[j] = 1; osb_fid[j] = id; osb_fctl[j] = want;
+		osb_fx[j] = mx; osb_fy[j] = my;
+		osb_fox[j] = x0; osb_foy[j] = y0;
+		osb_update(); return 1;
 	}
 	return 0;
 }
@@ -603,7 +747,7 @@ static void osb_dlg_feed(void) { osb_pad_feed(&osb_dlg_fed, osb_buttons, osb_sti
 static void dialog_finger(const SDL_Event *e) {
 	if (!screen_touch_device(e)) return;
 	int w = 0, h = 0; SDL_GetWindowSize(win, &w, &h);
-	if (osb_finger(e, e->tfinger.x * (float)w, e->tfinger.y * (float)h, w, h, 0)) osb_dlg_feed();
+	if (osb_finger(e, e->tfinger.x * (float)w, e->tfinger.y * (float)h, w, h, 0)) osb_dlg_feed();   /* (a dialog's fingers are its own: none is free) */
 }
 /* SDL's touch mouse (the first finger as the pointer) over a shown on-screen button: that press is the button's, not a
  * click on the dialog under it */
@@ -614,22 +758,45 @@ static int dialog_touch_mouse_on_osb(const SDL_Event *e) {
 	else return 0;
 	if (!window_osb_shown()) return 0;
 	int w = 0, h = 0; SDL_GetWindowSize(win, &w, &h);
-	OsbLayout L; osb_layout(&L, (float)w, (float)h, osb_size, 0);
+	OsbLayout L; osb_layout_ex(&L, (float)w, (float)h, osb_size, 0, osb_hide);
 	return osb_hit(&L, x, y) >= 0;
 }
 static void screen_finger(const SDL_Event *e) {
 	if (!screen_touch_device(e)) return;
 	int w = 0, h = 0; SDL_GetWindowSize(win, &w, &h);
 	const float mx = e->tfinger.x * (float)w, my = e->tfinger.y * (float)h;   /* (SDL's finger positions: 0-1 across the window) */
-	if (osb_finger(e, mx, my, w, h, OSB_PLATFORM_MENU && !overlay_intro_up())) return;
-	int k = -1, free_k = -1;
-	for (int i = 0; i < ST_FINGERS; i++) { if (st_down[i] && st_id[i] == e->tfinger.fingerID) k = i; else if (!st_down[i] && free_k < 0) free_k = i; }
-	if (e->type == SDL_EVENT_FINGER_UP || e->type == SDL_EVENT_FINGER_CANCELED) { if (k >= 0) st_down[k] = 0; return; }
+	int free_before = 0;
+	for (int j = 0; j < ST_FINGERS; j++) if (osb_fdown[j] && osb_fid[j] == e->tfinger.fingerID) free_before = osb_fctl[j] >= OSB_N;
+	if (osb_finger(e, mx, my, w, h, OSB_PLATFORM_MENU && !overlay_intro_up()) && !(touch_panel_drag && free_before)) return;   /* (touch_panel_drag: a free finger is the panel's too) */
+	int k = -1, free_k = -1, b = -1, free_b = -1;
+	for (int i = 0; i < ST_FINGERS; i++) {
+		if (st_down[i] && st_id[i] == e->tfinger.fingerID) k = i; else if (!st_down[i] && free_k < 0) free_k = i;
+		if (bf_down[i] && bf_id[i] == e->tfinger.fingerID) b = i; else if (!bf_down[i] && free_b < 0) free_b = i;
+	}
+	if (e->type == SDL_EVENT_FINGER_UP || e->type == SDL_EVENT_FINGER_CANCELED) { if (k >= 0) st_down[k] = 0; if (b >= 0) bf_down[b] = 0; return; }
 	int tx, ty;
-	if (k < 0) {   /* a new finger (a motion of one that landed on the bars is ignored) */
-		if (e->type != SDL_EVENT_FINGER_DOWN || free_k < 0 || !mouse_to_touch(mx, my, 0, &tx, &ty)) return;
+	if (k < 0) {
+		/* (TOUCH-FREE) a finger on the bars: nobody's, but it becomes the camera's or the D-pad's when it drags */
+		if (b >= 0) {
+			const float dx = mx - bf_x0[b], dy = my - bf_y0[b], th = osb_free_th();
+			if (dx * dx + dy * dy >= th * th && osb_free_take(e->tfinger.fingerID, mx, my, bf_x0[b], bf_y0[b], w, h, !overlay_intro_up())) bf_down[b] = 0;
+			return;
+		}
+		if (e->type != SDL_EVENT_FINGER_DOWN || free_k < 0 || !mouse_to_touch(mx, my, 0, &tx, &ty)) {   /* (a new finger on the bars: remembered, not the panel's) */
+			if (e->type == SDL_EVENT_FINGER_DOWN && free_b >= 0) { bf_down[free_b] = 1; bf_id[free_b] = e->tfinger.fingerID; bf_x0[free_b] = mx; bf_y0[free_b] = my; }
+			return;
+		}
 		k = free_k; st_id[k] = e->tfinger.fingerID; st_port[k] = rb_held;
-	} else if (!mouse_to_touch(mx, my, 1, &tx, &ty)) return;
+		st_wx0[k] = mx; st_wy0[k] = my;
+	} else {
+		/* (TOUCH-FREE) a front-panel finger that has dragged far enough stops being the touch screen's: it becomes the
+		 * camera's or the D-pad's (osb_free_take), and the panel lets go of it -- a tap never gets this far */
+		if (e->type == SDL_EVENT_FINGER_MOTION && !st_port[k]) {
+			const float dx = mx - st_wx0[k], dy = my - st_wy0[k], th = osb_free_th();
+			if (dx * dx + dy * dy >= th * th && osb_free_take(e->tfinger.fingerID, mx, my, st_wx0[k], st_wy0[k], w, h, !overlay_intro_up()) && !touch_panel_drag) { st_down[k] = 0; return; }   /* (touch_panel_drag: it stays the panel's as well) */
+		}
+		if (!mouse_to_touch(mx, my, 1, &tx, &ty)) return;
+	}
 	st_x[k] = tx; st_y[k] = st_port[k] ? clampi(ty, REAR_Y0, REAR_Y1) : ty;
 	st_down[k] = 1;
 }
@@ -1043,6 +1210,8 @@ void window_input(uint32_t *b, uint8_t s[4]) {
 	if (tilt_section && (kbm_on || !pad_gyro)) s[0] = 128;   /* a tilt section: left/right is the tilt (A / D, a gyro-less pad's stick), not a step or a steer */
 	*b |= osb_buttons;   /* (UI-01n) the on-screen buttons: pressed with whatever else is */
 	for (int k = 0; k < 2; k++) if (osb_stick_on[k]) { s[2 * k] = osb_sv[2 * k]; s[2 * k + 1] = osb_sv[2 * k + 1]; }
+	/* (GYRO-AIM) the aim key down: the phone's gyroscope steers the camera, the finger's drag does not */
+	if (gyro_aim && osb_aiming) gyro_aim_stick(&s[2], &s[3]);
 }
 /* a PS TV's pad (display.c: the "2" reads of port 1): the handheld's L and R are its L1 and R1, as a PS TV gives them to a
  * game that never asks; the other shoulder pair is its L2 and R2, and the stick clicks are there */
@@ -1369,6 +1538,13 @@ void window_run(void *(*fn)(void *), void *arg) {
 			if (e.type == SDL_EVENT_GAMEPAD_SENSOR_UPDATE) {
 				if (e.gsensor.sensor == SDL_SENSOR_ACCEL) motion_feed_accel(e.gsensor.data, e.gsensor.sensor_timestamp);
 				else if (e.gsensor.sensor == SDL_SENSOR_GYRO) motion_feed_gyro(e.gsensor.data, e.gsensor.sensor_timestamp);
+			}
+			if (e.type == SDL_EVENT_SENSOR_UPDATE) {   /* (GYRO-AIM) the phone's own gyroscope */
+				if (gyro && e.sensor.which == gyro_id) {
+					const float a = 0.25f;   /* the smoothing: about 60 ms at 60 Hz */
+					for (int i = 0; i < 3; i++) gyro_f[i] = gyro_f[i] * (1.0f - a) + e.sensor.data[i] * a;
+					gyro_at = SDL_GetTicksNS();
+				}
 			}
 			if ((e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat) || e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || (e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && (e.gaxis.value > 16000 || e.gaxis.value < -16000))) osb_other_input();   /* (UI-01n: auto hides the on-screen buttons) */
 			if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || (e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && (e.gaxis.value > 16000 || e.gaxis.value < -16000))) {
